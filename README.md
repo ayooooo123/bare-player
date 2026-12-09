@@ -6,7 +6,7 @@ Standalone JavaScript wrapper for the Rust WebAssembly media engine. It runs in 
 
 - **Cross-runtime adapters** via package conditional imports (`#runtime`, `#source-file`, `#source-http`) for Bare, Node.js, and browsers.
 - **Pluggable random-access sources**: `MemorySource`, `FileSource`, `HyperblobSource`, and `HttpRangeSource`.
-- **Two-tier WASM engine** bundled in `wasm/`: starts fast on `peartube_web_lite.wasm` and upgrades automatically to `peartube_web.wasm` when a container or software decoder requires it.
+- **Two-tier WASM engine** bundled in `wasm/`: starts fast on `bare_player_lite.wasm` and upgrades automatically to `bare_player.wasm` when a container or software decoder requires it.
 - **Async non-blocking cache**: handles `HOST_WOULD_BLOCK` / `STEP_NEED_BYTES` misses and deduplicated 2 MiB block fetches cleanly for async sources such as Hyperblobs and HTTP Range servers.
 - **Multiple output modes**: MSE fMP4 segments (`mse`), WebCodecs packets (`webcodecs`), and decoded software video/audio/subtitle frames (`software`).
 

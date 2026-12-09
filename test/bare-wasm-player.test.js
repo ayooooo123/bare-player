@@ -392,7 +392,7 @@ function buildMkvFixture(h264) {
         blocks.push(mkvSimpleBlock(3, audioRelMs, 0x80, createFlacFrame(seq, 800)))
       }
     }
-    const cueText = c === 0 ? 'Hello PearTube' : `Cue ${c + 1}`
+    const cueText = c === 0 ? 'Hello BarePlayer' : `Cue ${c + 1}`
     const subBlock = b4a.concat([Uint8Array.from([0x84, 0, 0, 0]), b4a.from(cueText)])
     blocks.push(ebmlEl(0xa0, b4a.concat([ebmlEl(0xa1, subBlock), ebmlEl(0x9b, ebmlUint(900))])))
     const cluster = ebmlEl(0x1f43b675, b4a.concat(blocks))
@@ -574,7 +574,7 @@ function buildWavFixture() {
 }
 
 function generateFixtures() {
-  const dir = makeTempDir('peartube-bare-wasm-fixtures')
+  const dir = makeTempDir('bare-player-fixtures')
   const h264 = createH264Codec()
   const mkvBytes = buildMkvFixture(h264)
   const mp4Bytes = buildMp4Fixture(h264)
@@ -894,7 +894,7 @@ defineTest(
       assert.equal(seen.mseAudioInit, 1, 'expected 1 MSE audio init segment')
       assert.ok(seen.mseAudioSeg >= 1, `expected >= 1 MSE audio segments, got ${seen.mseAudioSeg}`)
       assert.ok(
-        seen.subText.some((t) => t.includes('Hello PearTube')),
+        seen.subText.some((t) => t.includes('Hello BarePlayer')),
         `expected SRT subtitle cue, got ${JSON.stringify(seen.subText)}`
       )
 
@@ -997,7 +997,7 @@ defineTest(
 defineTest(
   'HyperblobSource: stores MKV in Corestore + Hyperblobs and remuxes fMP4 segments (async-only, no readSync)',
   async () => {
-    const storeDir = makeTempDir('peartube-hyperblob-test')
+    const storeDir = makeTempDir('bare-player-hyperblob-test')
     const store = new Corestore(storeDir)
     try {
       const core = store.get({ name: 'mkv-blobs' })

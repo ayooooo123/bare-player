@@ -39,8 +39,8 @@
       "bare": "./lib/sources/http-bare.js",
       "default": "./lib/sources/http-fetch.js"
     },
-    "./wasm/lite": "./wasm/peartube_web_lite.wasm",
-    "./wasm/full": "./wasm/peartube_web.wasm"
+    "./wasm/lite": "./wasm/bare_player_lite.wasm",
+    "./wasm/full": "./wasm/bare_player.wasm"
   },
   "dependencies": {
     "b4a": "^1.9.0"
