@@ -1,0 +1,94 @@
+{
+  "name": "bare-wasm-player",
+  "version": "0.1.0",
+  "description": "Standalone Holepunch Bare, Node, and Browser wrapper for the Rust WASM media engine",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "scripts": {
+    "postinstall": "node -e \"const fs=require('fs'),p=require('path');try{const b=require('bare-runtime')();fs.chmodSync(b,0o755);fs.mkdirSync('node_modules/.bin',{recursive:true});fs.rmSync('node_modules/.bin/bare',{force:true});fs.symlinkSync(p.relative('node_modules/.bin',b),'node_modules/.bin/bare')}catch{}}\"",
+    "test": "node --test test/bare-wasm-player.test.js",
+    "test:bare": "./node_modules/.bin/bare test/bare-wasm-player.test.js"
+  },
+  "imports": {
+    "#runtime": {
+      "bare": "./lib/runtime-bare.js",
+      "browser": "./lib/runtime-browser.js",
+      "default": "./lib/runtime-node.js"
+    },
+    "#source-file": {
+      "bare": "./lib/sources/file-bare.js",
+      "default": "./lib/sources/file-node.js"
+    },
+    "#source-http": {
+      "bare": "./lib/sources/http-bare.js",
+      "default": "./lib/sources/http-fetch.js"
+    }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./player": "./lib/player.js",
+    "./abi": "./lib/abi.js",
+    "./sources/memory": "./lib/sources/memory.js",
+    "./sources/file": {
+      "bare": "./lib/sources/file-bare.js",
+      "default": "./lib/sources/file-node.js"
+    },
+    "./sources/hyperblob": "./lib/sources/hyperblob.js",
+    "./sources/http": {
+      "bare": "./lib/sources/http-bare.js",
+      "default": "./lib/sources/http-fetch.js"
+    },
+    "./wasm/lite": "./wasm/peartube_web_lite.wasm",
+    "./wasm/full": "./wasm/peartube_web.wasm"
+  },
+  "dependencies": {
+    "b4a": "^1.9.0"
+  },
+  "devDependencies": {
+    "bare": "1.38.0",
+    "bare-fs": "^4.8.7",
+    "bare-hrtime": "^2.1.2",
+    "bare-http1": "^4.6.3",
+    "bare-https": "^4.0.0",
+    "bare-os": "^3.9.4",
+    "bare-path": "^3.1.3",
+    "bare-runtime": "1.38.0",
+    "bare-url": "^2.2.0",
+    "corestore": "^7.0.0",
+    "hyperblobs": "^2.13.0",
+    "hypercore-byte-stream": "2.0.4"
+  },
+  "peerDependencies": {
+    "bare-fs": "^4.0.0",
+    "bare-hrtime": "^1.0.0 || ^2.0.0",
+    "bare-http1": "^4.0.0",
+    "bare-https": "^4.0.0",
+    "bare-url": "^2.0.0",
+    "bare-wasm": "^0.1.1",
+    "hypercore-byte-stream": "^2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "bare-fs": {
+      "optional": true
+    },
+    "bare-hrtime": {
+      "optional": true
+    },
+    "bare-http1": {
+      "optional": true
+    },
+    "bare-https": {
+      "optional": true
+    },
+    "bare-url": {
+      "optional": true
+    },
+    "bare-wasm": {
+      "optional": true
+    },
+    "hypercore-byte-stream": {
+      "optional": true
+    }
+  }
+}
