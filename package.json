@@ -6,7 +6,7 @@
   "license": "MIT",
   "main": "./index.js",
   "scripts": {
-    "postinstall": "node -e \"const fs=require('fs'),p=require('path');try{const b=require('bare-runtime')();fs.chmodSync(b,0o755);fs.mkdirSync('node_modules/.bin',{recursive:true});fs.rmSync('node_modules/.bin/bare',{force:true});fs.symlinkSync(p.relative('node_modules/.bin',b),'node_modules/.bin/bare')}catch{}}\"",
+    "postinstall": "node -e \"const fs=require('fs'),p=require('path');try{const b=require('bare-runtime')();fs.chmodSync(b,0o755);fs.mkdirSync('node_modules/.bin',{recursive:true});fs.rmSync('node_modules/.bin/bare',{force:true});fs.symlinkSync(p.relative('node_modules/.bin',b),'node_modules/.bin/bare')}catch{}\"",
     "test": "node --test test/bare-wasm-player.test.js",
     "test:bare": "./node_modules/.bin/bare test/bare-wasm-player.test.js"
   },
