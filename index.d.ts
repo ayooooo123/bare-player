@@ -37,15 +37,15 @@ export interface MediaSource {
 }
 
 export interface TrackInfo {
-  index: number
+  stream: number
   kind: 'video' | 'audio' | 'subtitle' | string
   codec?: string
-  language?: string
-  title?: string
-  width?: number
-  height?: number
-  sampleRate?: number
-  channels?: number
+  language?: string | null
+  title?: string | null
+  width?: number | null
+  height?: number | null
+  sampleRate?: number | null
+  channels?: number | null
   [key: string]: unknown
 }
 

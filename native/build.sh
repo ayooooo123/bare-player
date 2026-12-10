@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds size-optimized native N-API prebuilds (Holepunch Bare + BareKit + Node.js)
-# into prebuilds/<platform>-<arch>/bare-player.bare.
+# Builds size-optimized native N-API prebuilds (Bare + BareKit + Node.js)
+# into npm/<platform>-<arch>/prebuilds/<platform>-<arch>/bare-player.bare.
 #
 # Usage:
 #   ./native/build.sh darwin-arm64
@@ -55,7 +55,7 @@ case "$TARGET_KEY" in
     ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.dylib"
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-undefined -C link-arg=dynamic_lookup -C link-arg=-Wl,-install_name,@rpath/$OUT_NAME -C link-arg=-Wl,-exported_symbols_list,$NATIVE/exports.darwin -C link-arg=-Wl,-dead_strip"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
-    OUT_DIR="$ROOT/prebuilds/darwin-arm64"
+    OUT_DIR="$ROOT/npm/darwin-arm64/prebuilds/darwin-arm64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     strip -x "$OUT_DIR/$OUT_NAME"
@@ -68,7 +68,7 @@ case "$TARGET_KEY" in
     ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.dylib"
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-undefined -C link-arg=dynamic_lookup -C link-arg=-Wl,-install_name,@rpath/$OUT_NAME -C link-arg=-Wl,-exported_symbols_list,$NATIVE/exports.darwin -C link-arg=-Wl,-dead_strip"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
-    OUT_DIR="$ROOT/prebuilds/ios-arm64"
+    OUT_DIR="$ROOT/npm/ios-arm64/prebuilds/ios-arm64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     strip -x "$OUT_DIR/$OUT_NAME"
@@ -80,7 +80,7 @@ case "$TARGET_KEY" in
     ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.so"
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--version-script=$NATIVE/exports.map -C link-arg=-Wl,--allow-shlib-undefined"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
-    OUT_DIR="$ROOT/prebuilds/linux-x64"
+    OUT_DIR="$ROOT/npm/linux-x64/prebuilds/linux-x64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     strip --strip-all "$OUT_DIR/$OUT_NAME"
@@ -109,7 +109,7 @@ case "$TARGET_KEY" in
     ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.so"
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--pack-dyn-relocs=android -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--version-script=$NATIVE/exports.map -C link-arg=-Wl,--allow-shlib-undefined"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
-    OUT_DIR="$ROOT/prebuilds/android-arm64"
+    OUT_DIR="$ROOT/npm/android-arm64/prebuilds/android-arm64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     "$NDK_BIN/llvm-strip" --strip-all "$OUT_DIR/$OUT_NAME"
@@ -120,7 +120,7 @@ case "$TARGET_KEY" in
     WIN_FLAGS="-Z location-detail=none -Z fmt-debug=none $REMAP_FLAGS"
     export RUSTFLAGS="$WIN_FLAGS -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS
-    OUT_DIR="$ROOT/prebuilds/win32-x64"
+    OUT_DIR="$ROOT/npm/win32-x64/prebuilds/win32-x64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     ;;

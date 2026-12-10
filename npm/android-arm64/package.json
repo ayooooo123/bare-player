@@ -1,0 +1,31 @@
+{
+  "name": "bare-player-android-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt Android ARM64 native addon for bare-player",
+  "type": "module",
+  "addon": true,
+  "exports": {
+    ".": "./index.js",
+    "./addon": "./prebuilds/android-arm64/bare-player.bare",
+    "./package": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "prebuilds"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ayooooo123/bare-player.git"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/ayooooo123/bare-player/issues"
+  },
+  "homepage": "https://github.com/ayooooo123/bare-player#readme",
+  "os": [
+    "android"
+  ],
+  "cpu": [
+    "arm64"
+  ]
+}
