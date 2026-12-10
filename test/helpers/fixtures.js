@@ -226,7 +226,7 @@ function buildPcmFrame(sampleRate, channels, ms, freqHz) {
   return buf
 }
 
-function buildMkvFixture(h264) {
+function buildMkvFixture(h264, { durationSec = 3, padBytes = 24 * 1024 } = {}) {
   const flacPrivate = createFlacCodecPrivate()
   const ebml = ebmlEl(
     0x1a45dfa3,
@@ -238,7 +238,7 @@ function buildMkvFixture(h264) {
   )
   const info = ebmlEl(
     0x1549a966,
-    b4a.concat([ebmlEl(0x2ad7b1, ebmlUint(1_000_000)), ebmlEl(0x4489, f64be(3000))])
+    b4a.concat([ebmlEl(0x2ad7b1, ebmlUint(1_000_000)), ebmlEl(0x4489, f64be(durationSec * 1000))])
   )
   const videoTrack = ebmlEl(
     0xae,
@@ -284,21 +284,24 @@ function buildMkvFixture(h264) {
     b4a.concat([videoTrack, makeAudioTrack(2), makeAudioTrack(3), subTrack])
   )
 
-  const voidPad = ebmlEl(0xec, new Uint8Array(24 * 1024))
+  const voidPad = padBytes > 0 ? ebmlEl(0xec, new Uint8Array(padBytes)) : null
+  const idrPool = Array.from({ length: 16 }, (_, i) => h264.makeIdr(i))
+  const flac400Pool = Array.from({ length: 128 }, (_, i) => createFlacFrame(i, 400))
+  const flac800Pool = Array.from({ length: 128 }, (_, i) => createFlacFrame(i, 800))
   const clusters = []
   const clusterOffsets = []
   let segOffset = info.byteLength + tracks.byteLength
 
-  for (let c = 0; c < 3; c++) {
+  for (let c = 0; c < durationSec; c++) {
     clusterOffsets.push({ timeMs: c * 1000, relPos: segOffset })
     const blocks = [ebmlEl(0xe7, ebmlUint(c * 1000))]
     for (let f = 0; f < 10; f++) {
-      blocks.push(mkvSimpleBlock(1, f * 100, 0x80, h264.makeIdr(c * 10 + f)))
+      blocks.push(mkvSimpleBlock(1, f * 100, 0x80, idrPool[(c * 10 + f) & 15]))
       for (let a = 0; a < 4; a++) {
         const audioRelMs = f * 100 + a * 24
         const seq = (c * 40 + f * 4 + a) & 0x7f
-        blocks.push(mkvSimpleBlock(2, audioRelMs, 0x80, createFlacFrame(seq, 400)))
-        blocks.push(mkvSimpleBlock(3, audioRelMs, 0x80, createFlacFrame(seq, 800)))
+        blocks.push(mkvSimpleBlock(2, audioRelMs, 0x80, flac400Pool[seq]))
+        blocks.push(mkvSimpleBlock(3, audioRelMs, 0x80, flac800Pool[seq]))
       }
     }
     const cueText = c === 0 ? 'Hello BarePlayer' : `Cue ${c + 1}`
@@ -307,12 +310,11 @@ function buildMkvFixture(h264) {
     const cluster = ebmlEl(0x1f43b675, b4a.concat(blocks))
     clusters.push(cluster)
     segOffset += cluster.byteLength
-    if (c < 2) {
+    if (voidPad && c < durationSec - 1) {
       clusters.push(voidPad)
       segOffset += voidPad.byteLength
     }
   }
-
   const cuePoints = clusterOffsets.map(({ timeMs, relPos }) =>
     ebmlEl(
       0xbb,
@@ -487,6 +489,10 @@ export function generateFixtures() {
     mp4Bytes: buildMp4Fixture(h264),
     wavBytes: buildWavFixture()
   }
+}
+
+export function createBenchmarkMkv(durationSec = 60) {
+  return buildMkvFixture(createH264Codec(), { durationSec, padBytes: 0 })
 }
 
 export function hasFourCC(u8, fourcc) {
