@@ -928,11 +928,18 @@ fn parse_hevc_packet(
         if header.nuh_layer_id != 0 || header.nal_unit_type > 31 {
             continue;
         }
-        // Bound the RBSP conversion to at most first 4096 bytes of slice payload
-        let payload = &nal[2..nal.len().min(4096 + 2)];
-        let rbsp = entry::rbsp(payload);
-        if rbsp.first().map_or(false, |b| b & 0x80 != 0) {
-            let mut br = oxideav_h265::bitreader::BitReader::new(&rbsp);
+        // first_slice_segment_in_pic_flag is bit 7 of byte 0; byte 0 can never be an
+        // emulation-prevention 0x03 byte, so skip non-first slices before unescaping.
+        let payload = &nal[2..];
+        if payload.first().map_or(true, |b| b & 0x80 == 0) {
+            continue;
+        }
+        let mut stack_rbsp = [0u8; 128];
+        let stack_len = entry::rbsp_into(payload, &mut stack_rbsp);
+        let heap_rbsp;
+        let mut rbsp = &stack_rbsp[..stack_len];
+        {
+            let mut br = oxideav_h265::bitreader::BitReader::new(rbsp);
             let _first = br.u1().map_err(|_| ())?;
             if (16..=23).contains(&header.nal_unit_type) {
                 let _ = br.u1().map_err(|_| ())?;
@@ -944,14 +951,26 @@ fn parse_hevc_packet(
             let pps = pps_map.get(&(pps_id as u8)).ok_or(())?;
             let sps = sps_map.get(&pps.sps_id).ok_or(())?;
 
-            let sh = oxideav_h265::slice::SliceSegmentHeader::parse(
-                &rbsp,
+            let sh = match oxideav_h265::slice::SliceSegmentHeader::parse(
+                rbsp,
                 header.nal_unit_type,
                 sps,
                 pps,
-            )
-            .map_err(|_| ())?;
-
+            ) {
+                Ok(sh) => sh,
+                Err(_) if payload.len() > stack_rbsp.len() => {
+                    heap_rbsp = entry::rbsp(&payload[..payload.len().min(4096)]);
+                    rbsp = &heap_rbsp;
+                    oxideav_h265::slice::SliceSegmentHeader::parse(
+                        rbsp,
+                        header.nal_unit_type,
+                        sps,
+                        pps,
+                    )
+                    .map_err(|_| ())?
+                }
+                Err(_) => return Err(()),
+            };
             let nal_kind = oxideav_h265::poc::NalKind::new(header.nal_unit_type);
             let is_idr = nal_kind.is_idr();
             let is_bla = nal_kind.is_bla();
@@ -1029,12 +1048,19 @@ fn parse_h264_packet(
         if !(1..=5).contains(&nal_type) {
             continue;
         }
-        // Bound the RBSP conversion to at most first 4096 bytes of slice payload
-        let payload = &nal[1..nal.len().min(4096 + 1)];
-        let rbsp = entry::rbsp(payload);
-        if rbsp.first().map_or(false, |b| b & 0x80 != 0) {
+        // first_mb_in_slice == 0 encodes as a leading '1' bit in Exp-Golomb; byte 0 can
+        // never be an emulation-prevention 0x03 byte, so skip non-zero slices early.
+        let payload = &nal[1..];
+        if payload.first().map_or(true, |b| b & 0x80 == 0) {
+            continue;
+        }
+        let mut stack_rbsp = [0u8; 128];
+        let stack_len = entry::rbsp_into(payload, &mut stack_rbsp);
+        let heap_rbsp;
+        let mut rbsp = &stack_rbsp[..stack_len];
+        {
             // first_mb_in_slice == 0
-            let mut br = oxideav_h265::bitreader::BitReader::new(&rbsp);
+            let mut br = oxideav_h265::bitreader::BitReader::new(rbsp);
             let first_mb = br.ue().map_err(|_| ())?;
             if first_mb != 0 {
                 continue;
@@ -1060,14 +1086,26 @@ fn parse_h264_packet(
                 nal_unit_type: oxideav_h264::nal::NalUnitType::from_u8(nal_type),
             };
 
-            let sh = oxideav_h264::slice_header::SliceHeader::parse(
-                &rbsp,
+            let sh = match oxideav_h264::slice_header::SliceHeader::parse(
+                rbsp,
                 sps,
                 pps,
                 &nal_header,
-            )
-            .map_err(|_| ())?;
-
+            ) {
+                Ok(sh) => sh,
+                Err(_) if payload.len() > stack_rbsp.len() => {
+                    heap_rbsp = entry::rbsp(&payload[..payload.len().min(4096)]);
+                    rbsp = &heap_rbsp;
+                    oxideav_h264::slice_header::SliceHeader::parse(
+                        rbsp,
+                        sps,
+                        pps,
+                        &nal_header,
+                    )
+                    .map_err(|_| ())?
+                }
+                Err(_) => return Err(()),
+            };
             if sh.field_pic_flag {
                 return Err(());
             }
@@ -1200,6 +1238,25 @@ mod entry {
             out.push(b);
         }
         out
+    }
+
+    /// Unescape at most `out.len()` RBSP bytes into a caller-provided stack buffer.
+    pub(super) fn rbsp_into(payload: &[u8], out: &mut [u8]) -> usize {
+        let mut len = 0;
+        let mut zeros = 0u8;
+        for &b in payload {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+            if len >= out.len() {
+                break;
+            }
+            out[len] = b;
+            len += 1;
+        }
+        len
     }
 }
 

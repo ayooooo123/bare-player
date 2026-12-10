@@ -562,6 +562,14 @@ impl StereoMix {
             return 0;
         }
         let ch = self.channels.clamp(1, 64);
+        // Fast path: stereo interleaved S16 (FLAC / LPCM) overwrites every output sample,
+        // so skip the redundant zero-fill and convert directly via NEON / SIMD128.
+        if matches!(format, SampleFormat::S16) && ch == 2 {
+            let plane = &af.data[0];
+            let avail = (plane.len() / 4).min(n);
+            ffi::append_s16le_stereo_f32(plane, avail, out_l, out_r);
+            return avail;
+        }
         let base_idx = out_l.len();
         out_l.resize(base_idx + n, 0.0);
         out_r.resize(base_idx + n, 0.0);
@@ -666,28 +674,16 @@ impl StereoMix {
                 out_r.truncate(base_idx + avail);
                 let dl = &mut out_l[base_idx..base_idx + avail];
                 let dr = &mut out_r[base_idx..base_idx + avail];
-                if ch == 2 {
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        ffi::deinterleave_s16le_stereo_simd(plane, avail, dl, dr);
+                for (i, frame) in plane[..avail * ch * 2].chunks_exact(ch * 2).enumerate() {
+                    let mut l = 0.0f32;
+                    let mut r = 0.0f32;
+                    for (b, &[gl, gr]) in frame.chunks_exact(2).zip(&self.gains[..ch]) {
+                        let s = i16::from_le_bytes([b[0], b[1]]) as f32 * SCALE;
+                        l += s * gl;
+                        r += s * gr;
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    for (i, frame) in plane[..avail * 4].chunks_exact(4).enumerate() {
-                        dl[i] = i16::from_le_bytes([frame[0], frame[1]]) as f32 * SCALE;
-                        dr[i] = i16::from_le_bytes([frame[2], frame[3]]) as f32 * SCALE;
-                    }
-                } else {
-                    for (i, frame) in plane[..avail * ch * 2].chunks_exact(ch * 2).enumerate() {
-                        let mut l = 0.0f32;
-                        let mut r = 0.0f32;
-                        for (b, &[gl, gr]) in frame.chunks_exact(2).zip(&self.gains[..ch]) {
-                            let s = i16::from_le_bytes([b[0], b[1]]) as f32 * SCALE;
-                            l += s * gl;
-                            r += s * gr;
-                        }
-                        dl[i] = ffi::soft_limit_f32(l);
-                        dr[i] = ffi::soft_limit_f32(r);
-                    }
+                    dl[i] = ffi::soft_limit_f32(l);
+                    dr[i] = ffi::soft_limit_f32(r);
                 }
                 avail
             }

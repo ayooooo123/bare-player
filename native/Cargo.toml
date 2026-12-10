@@ -120,6 +120,8 @@ opt-level = "z"
 opt-level = 2
 [profile.release-lite.package.codec-dca]
 opt-level = "z"
+[profile.release-lite.package.oxideav-flac]
+opt-level = 3
 [profile.release-lite.package.oxideav-aac]
 opt-level = "z"
 [profile.release-lite.package.oxideav-ac3]
