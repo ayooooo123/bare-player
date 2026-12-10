@@ -117,7 +117,8 @@ case "$TARGET_KEY" in
   win32-x64)
     TRIPLE="x86_64-pc-windows-msvc"
     ARTIFACT="target/$TRIPLE/$PROFILE/bare_player_native.dll"
-    export RUSTFLAGS="$COMMON_FLAGS -C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+    WIN_FLAGS="-Z unstable-options -C panic=immediate-abort -Z location-detail=none -Z fmt-debug=none $REMAP_FLAGS"
+    export RUSTFLAGS="$WIN_FLAGS -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/DEBUG:NONE"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
     OUT_DIR="$ROOT/prebuilds/win32-x64"
     mkdir -p "$OUT_DIR"
