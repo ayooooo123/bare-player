@@ -230,40 +230,61 @@ async function benchFfmpegComparison(bytes, ext, rounds) {
         await p.destroy()
       }
     }
-    const runFfmpeg = (threads) => {
-      const args = [
-        '-v',
-        'error',
-        '-nostdin',
-        ...(threads ? ['-threads', String(threads)] : []),
-        '-i',
-        tmpFile,
-        '-map',
-        '0:v:0',
-        '-c:v',
-        'copy',
-        '-movflags',
-        '+frag_keyframe+empty_moov+default_base_moof',
-        '-f',
-        'mp4',
-        '/dev/null',
-        '-map',
-        '0:a:0',
-        '-c:a',
-        'pcm_f32le',
-        '-f',
-        'f32le',
-        '/dev/null'
-      ]
+    const nullSink = os.platform() === 'win32' ? 'NUL' : '/dev/null'
+    const makeFfmpegArgs = (threads, logLevel = 'error') => [
+      '-y',
+      '-v',
+      logLevel,
+      '-nostdin',
+      ...(threads ? ['-threads', String(threads)] : []),
+      '-i',
+      tmpFile,
+      '-map',
+      '0:v:0',
+      '-c:v',
+      'copy',
+      '-movflags',
+      '+frag_keyframe+empty_moov+default_base_moof',
+      '-f',
+      'mp4',
+      nullSink,
+      '-map',
+      '0:a:0',
+      '-c:a',
+      'pcm_f32le',
+      '-f',
+      'f32le',
+      nullSink
+    ]
+    const runFfmpeg = (threads, { verify = false } = {}) => {
+      const args = makeFfmpegArgs(threads, verify ? 'info' : 'error')
       const t0 = nowMs()
-      cp.execFileSync('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] })
-      return { elapsedMs: nowMs() - t0 }
+      const res = cp.spawnSync('ffmpeg', args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'ignore', 'pipe']
+      })
+      const elapsedMs = nowMs() - t0
+      if (res.error) throw res.error
+      if (res.status !== 0) {
+        throw new Error(`ffmpeg exited ${res.status}: ${(res.stderr || '').trim()}`)
+      }
+      if (verify) {
+        const stderr = res.stderr || ''
+        if (/already exists|Exiting\./i.test(stderr) || !/audio:\s*[1-9]\d*/i.test(stderr)) {
+          throw new Error(
+            `ffmpeg verification failed (did not decode audio): ${stderr.slice(-400)}`
+          )
+        }
+      } else if (res.stderr && res.stderr.trim().length > 0) {
+        throw new Error(`ffmpeg reported error: ${res.stderr.trim()}`)
+      }
+      return { elapsedMs }
     }
 
-    await runFilePlayer('native')
+    const warmNative = await runFilePlayer('native')
     await runFilePlayer('wasm')
-    runFfmpeg(1)
-    runFfmpeg(0)
+    runFfmpeg(1, { verify: true })
+    runFfmpeg(0, { verify: true })
 
     const nativeTimes = []
     const wasmTimes = []
@@ -277,6 +298,7 @@ async function benchFfmpegComparison(bytes, ext, rounds) {
     }
     return {
       version,
+      outBytes: warmNative.outBytes,
       nativeFileMs: statsOf(nativeTimes),
       wasmFileMs: statsOf(wasmTimes),
       ffmpegSingleThreadMs: statsOf(ff1Times),
@@ -425,8 +447,9 @@ if (opts.json) {
     console.log(`FFmpeg CLI comparison (FileSource vs ${ff.version}, n=${opts.rounds}):`)
     console.log('| Engine | Median wall time | Throughput (out) | Real-time speed |')
     console.log('| --- | ---: | ---: | ---: |')
+    const ffOutMiB = (ff.outBytes || refNative.outBytes) / (1024 * 1024)
     const row = (label, med) =>
-      `| ${label} | ${fmt(med)} ms | ${fmt(outMiB / (med / 1000), 1)} MiB/s | ${fmt(mediaDuration / (med / 1000), 0)}x RT |`
+      `| ${label} | ${fmt(med)} ms | ${fmt(ffOutMiB / (med / 1000), 1)} MiB/s | ${fmt(mediaDuration / (med / 1000), 0)}x RT |`
     console.log(row('`bare-player` native `.bare` (1 thread, in-process)', ff.nativeFileMs.median))
     console.log(row('`bare-player` WASM `lite` (1 thread, in-process)', ff.wasmFileMs.median))
     console.log(

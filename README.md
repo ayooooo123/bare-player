@@ -194,27 +194,33 @@ node bench.js --file /path/to/video.mkv --compare-ffmpeg
 
 ### Head-to-Head vs Native C `ffmpeg 9.0.2` (Apple M1 Pro, `darwin-arm64`, `FileSource`, Node 24.18)
 
-Same MKV input on disk (H.264 video remuxed to fragmented MP4 + 48 kHz stereo FLAC decoded to 32-bit float PCM, `n=5` median after warmup, load 8.3):
+Same MKV input on disk (H.264 video remuxed to fragmented MP4 + 48 kHz stereo FLAC decoded to 32-bit float PCM, `n=5` median after verified warmup; `n=3` on 422 MiB 600 s real file):
 
-| Workload                  | Engine                                                    | Median wall time | Output throughput | Real-time speed |
-| ------------------------- | --------------------------------------------------------- | ---------------: | ----------------: | --------------: |
-| 180 s MKV (28.18 MiB out) | `bare-player` native `.bare` (1 thread, in-process)       |     **29.04 ms** |       970.5 MiB/s |       6,198x RT |
-| 180 s MKV (28.18 MiB out) | `bare-player` WASM `lite` (1 thread, in-process)          |         29.66 ms |       950.1 MiB/s |       6,068x RT |
-| 180 s MKV (28.18 MiB out) | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |         46.99 ms |       599.7 MiB/s |       3,830x RT |
-| 180 s MKV (28.18 MiB out) | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |         46.45 ms |       606.7 MiB/s |       3,875x RT |
-| 600 s MKV (93.94 MiB out) | `bare-player` native `.bare` (1 thread, in-process)       |         89.64 ms | **1,048.0 MiB/s** |   **6,694x RT** |
-| 600 s MKV (93.94 MiB out) | `bare-player` WASM `lite` (1 thread, in-process)          |         96.52 ms |       973.3 MiB/s |       6,216x RT |
-| 600 s MKV (93.94 MiB out) | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |         53.11 ms |     1,768.8 MiB/s |      11,298x RT |
-| 600 s MKV (93.94 MiB out) | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |     **47.04 ms** |     1,996.9 MiB/s |      12,755x RT |
+| Workload                                                       | Engine                                                    | Median wall time | Output throughput | Real-time speed |
+| -------------------------------------------------------------- | --------------------------------------------------------- | ---------------: | ----------------: | --------------: |
+| Synthetic 180 s MKV (28.18 MiB out)                            | `bare-player` native `.bare` (1 thread, in-process)       |     **23.06 ms** | **1,221.9 MiB/s** |   **7,804x RT** |
+| Synthetic 180 s MKV (28.18 MiB out)                            | `bare-player` WASM `lite` (1 thread, in-process)          |         31.09 ms |       906.5 MiB/s |       5,790x RT |
+| Synthetic 180 s MKV (28.18 MiB out)                            | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |        114.88 ms |       245.3 MiB/s |       1,567x RT |
+| Synthetic 600 s MKV (93.94 MiB out)                            | `bare-player` native `.bare` (1 thread, in-process)       |     **70.59 ms** | **1,330.8 MiB/s** |   **8,500x RT** |
+| Synthetic 600 s MKV (93.94 MiB out)                            | `bare-player` WASM `lite` (1 thread, in-process)          |         97.05 ms |       968.0 MiB/s |       6,182x RT |
+| Synthetic 600 s MKV (93.94 MiB out)                            | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |        263.26 ms |       356.8 MiB/s |       2,279x RT |
+| Real 60 s 720p H.264 + FLAC L5 (42.2 MiB in / 50.7 MiB out)    | `bare-player` native `.bare` (1 thread, in-process)       |    **123.65 ms** |   **410.0 MiB/s** |     **485x RT** |
+| Real 60 s 720p H.264 + FLAC L5 (42.2 MiB in / 50.7 MiB out)    | `bare-player` WASM `lite` (1 thread, in-process)          |        164.40 ms |       308.4 MiB/s |         365x RT |
+| Real 60 s 720p H.264 + FLAC L5 (42.2 MiB in / 50.7 MiB out)    | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |        136.85 ms |       370.4 MiB/s |         438x RT |
+| Real 60 s 720p H.264 + FLAC L5 (42.2 MiB in / 50.7 MiB out)    | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |    **101.25 ms** |   **500.7 MiB/s** |     **593x RT** |
+| Real 600 s 720p H.264 + FLAC L5 (422.2 MiB in / 506.7 MiB out) | `bare-player` native `.bare` (1 thread, in-process)       |      1,205.18 ms |       420.4 MiB/s |         498x RT |
+| Real 600 s 720p H.264 + FLAC L5 (422.2 MiB in / 506.7 MiB out) | `bare-player` WASM `lite` (1 thread, in-process)          |      1,551.21 ms |       326.6 MiB/s |         387x RT |
+| Real 600 s 720p H.264 + FLAC L5 (422.2 MiB in / 506.7 MiB out) | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |    **853.86 ms** |       593.4 MiB/s |         703x RT |
+| Real 600 s 720p H.264 + FLAC L5 (422.2 MiB in / 506.7 MiB out) | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |    **527.80 ms** |   **960.0 MiB/s** |   **1,137x RT** |
 
-In-process `bare-player` avoids CLI process spawn overhead on shorter streams (**29 ms vs 46 ms** on 180 s) and sustains **>1.0 GiB/s (~6,700x real-time)** on a 10-minute stream in pure safe Rust compiled for minimum binary size (`opt-level = "z"`), within 1.7x of single-threaded native C/NEON FFmpeg.
+In-process `bare-player` beats single-threaded `ffmpeg 9.0.2` CLI on the synthetic workloads (**3.7x–5.0x faster**) and on a real 60 s 720p H.264 + Rice/LPC FLAC L5 file (**123.7 ms vs 136.9 ms**), and sustains **~500x real-time (420 MiB/s)** single-threaded on a 422 MiB 10-minute 720p file inside a **2.0 MiB** native `.bare` binary.
 
 ### Interactive Latency & Runtime Footprint (Bare v1.38.0, 180 s MKV, `n=10`)
 
 | Platform / CPU                          | Cold open (`.bare` / WASM) |          Full remux + FLAC decode | Random seek (20 seeks) |        WASM heap |
 | --------------------------------------- | -------------------------: | --------------------------------: | ---------------------: | ---------------: |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) |          1.03 ms / 3.52 ms |   29.62 ms (951 MiB/s) / 34.89 ms |    0.227 ms / 0.261 ms | 0 MiB / 2.38 MiB |
-| `linux-x64` (Intel i7-10710U, load 3.0) |          2.33 ms / 8.84 ms | 101.80 ms (277 MiB/s) / 170.40 ms |    0.439 ms / 0.797 ms | 0 MiB / 2.38 MiB |
+| `darwin-arm64` (Apple M1 Pro, load 4.5) |          1.08 ms / 3.08 ms | 23.98 ms (1,175 MiB/s) / 34.52 ms |    0.225 ms / 0.259 ms | 0 MiB / 2.38 MiB |
+| `linux-x64` (Intel i7-10710U, load 3.6) |         2.67 ms / 10.42 ms |   97.70 ms (289 MiB/s) / 95.45 ms |    0.397 ms / 0.694 ms | 0 MiB / 2.38 MiB |
 
 ## License
 

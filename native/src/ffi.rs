@@ -462,32 +462,86 @@ pub fn deinterleave_f32le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32]
     }
 }
 
-/// SIMD128 deinterleave + scale for stereo interleaved s16le PCM (4 stereo frames/iter).
-#[cfg(target_arch = "wasm32")]
-pub fn deinterleave_s16le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32], dr: &mut [f32]) {
+/// Deinterleave + scale stereo interleaved s16le PCM directly onto `out_l`/`out_r` without
+/// zero-filling the destination first. Uses NEON on aarch64 and SIMD128 on wasm32.
+pub fn append_s16le_stereo_f32(
+    plane: &[u8],
+    avail: usize,
+    out_l: &mut Vec<f32>,
+    out_r: &mut Vec<f32>,
+) {
     const SCALE: f32 = 1.0 / 32768.0;
-    let n = avail.min(dl.len()).min(dr.len()).min(plane.len() / 4);
-    let vecs = n / 4;
-    let scale_v = f32x4_splat(SCALE);
-    let sp = plane.as_ptr();
-    let lp = dl.as_mut_ptr();
-    let rp = dr.as_mut_ptr();
-    for i in 0..vecs {
-        unsafe {
-            // [L0, R0, L1, R1, L2, R2, L3, R3] as i16x8
-            let v = v128_load(sp.add(i * 16) as *const v128);
-            let l_i16 = i16x8_shuffle::<0, 2, 4, 6, 0, 2, 4, 6>(v, v);
-            let r_i16 = i16x8_shuffle::<1, 3, 5, 7, 1, 3, 5, 7>(v, v);
-            let l_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(l_i16)), scale_v);
-            let r_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(r_i16)), scale_v);
-            v128_store(lp.add(i * 4) as *mut v128, l_f);
-            v128_store(rp.add(i * 4) as *mut v128, r_f);
-        }
+    let n = avail.min(plane.len() / 4);
+    if n == 0 {
+        return;
     }
-    for i in (vecs * 4)..n {
-        let base = i * 4;
-        dl[i] = i16::from_le_bytes([plane[base], plane[base + 1]]) as f32 * SCALE;
-        dr[i] = i16::from_le_bytes([plane[base + 2], plane[base + 3]]) as f32 * SCALE;
+    let base_l = out_l.len();
+    let base_r = out_r.len();
+    out_l.reserve(n);
+    out_r.reserve(n);
+    // SAFETY: `reserve(n)` guarantees `n` writable `f32` slots at `base..base + n`, and
+    // every slot is initialized before `set_len`.
+    unsafe {
+        let lp = out_l.as_mut_ptr().add(base_l);
+        let rp = out_r.as_mut_ptr().add(base_r);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let scale_v = vdupq_n_f32(SCALE);
+            let vecs = n / 8;
+            let sp = plane.as_ptr();
+            for i in 0..vecs {
+                let mut aligned = [0i16; 16];
+                core::ptr::copy_nonoverlapping(
+                    sp.add(i * 32),
+                    aligned.as_mut_ptr().cast::<u8>(),
+                    32,
+                );
+                let lr = vld2q_s16(aligned.as_ptr());
+                let l_lo = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lr.0))), scale_v);
+                let l_hi = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lr.0)), scale_v);
+                let r_lo = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lr.1))), scale_v);
+                let r_hi = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lr.1)), scale_v);
+                vst1q_f32(lp.add(i * 8), l_lo);
+                vst1q_f32(lp.add(i * 8 + 4), l_hi);
+                vst1q_f32(rp.add(i * 8), r_lo);
+                vst1q_f32(rp.add(i * 8 + 4), r_hi);
+            }
+            for i in (vecs * 8)..n {
+                let b = i * 4;
+                lp.add(i).write(i16::from_le_bytes([plane[b], plane[b + 1]]) as f32 * SCALE);
+                rp.add(i).write(i16::from_le_bytes([plane[b + 2], plane[b + 3]]) as f32 * SCALE);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let vecs = n / 4;
+            let scale_v = f32x4_splat(SCALE);
+            let sp = plane.as_ptr();
+            for i in 0..vecs {
+                let v = v128_load(sp.add(i * 16) as *const v128);
+                let l_i16 = i16x8_shuffle::<0, 2, 4, 6, 0, 2, 4, 6>(v, v);
+                let r_i16 = i16x8_shuffle::<1, 3, 5, 7, 1, 3, 5, 7>(v, v);
+                let l_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(l_i16)), scale_v);
+                let r_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(r_i16)), scale_v);
+                v128_store(lp.add(i * 4) as *mut v128, l_f);
+                v128_store(rp.add(i * 4) as *mut v128, r_f);
+            }
+            for i in (vecs * 4)..n {
+                let b = i * 4;
+                lp.add(i).write(i16::from_le_bytes([plane[b], plane[b + 1]]) as f32 * SCALE);
+                rp.add(i).write(i16::from_le_bytes([plane[b + 2], plane[b + 3]]) as f32 * SCALE);
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+        {
+            for (i, frame) in plane[..n * 4].chunks_exact(4).enumerate() {
+                lp.add(i).write(i16::from_le_bytes([frame[0], frame[1]]) as f32 * SCALE);
+                rp.add(i).write(i16::from_le_bytes([frame[2], frame[3]]) as f32 * SCALE);
+            }
+        }
+        out_l.set_len(base_l + n);
+        out_r.set_len(base_r + n);
     }
 }
 
