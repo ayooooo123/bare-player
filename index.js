@@ -1,4 +1,5 @@
-export { WasmMediaPlayer, createPlayer } from './lib/player.js'
+export { Player, WasmMediaPlayer, createPlayer } from './lib/player.js'
+export { PlayerError } from './lib/errors.js'
 export { NativeAbi } from './lib/native-abi.js'
 export {
   WasmAbi,
@@ -44,3 +45,4 @@ export {
   nowMs,
   createAbortController
 } from '#runtime'
+export { default } from './lib/player.js'
