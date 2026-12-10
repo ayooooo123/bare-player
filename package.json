@@ -1,14 +1,23 @@
 {
-  "name": "bare-wasm-player",
+  "name": "bare-player",
   "version": "0.1.0",
-  "description": "Standalone Holepunch Bare, Node, and Browser wrapper for the Rust WASM media engine",
+  "description": "Standalone cross-platform media player engine for Holepunch Bare, BareKit, Node.js, and browsers (~2 MB native .bare addon + WASM fallback)",
   "type": "module",
+  "addon": true,
   "license": "MIT",
   "main": "./index.js",
+  "files": [
+    "index.js",
+    "lib",
+    "prebuilds",
+    "wasm",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "postinstall": "node -e \"const fs=require('fs'),p=require('path');try{const b=require('bare-runtime')();fs.chmodSync(b,0o755);fs.mkdirSync('node_modules/.bin',{recursive:true});fs.rmSync('node_modules/.bin/bare',{force:true});fs.symlinkSync(p.relative('node_modules/.bin',b),'node_modules/.bin/bare')}catch{}\"",
-    "test": "node --test test/bare-wasm-player.test.js",
-    "test:bare": "./node_modules/.bin/bare test/bare-wasm-player.test.js"
+    "postinstall": "node -e \"const fs=require('fs'),p=require('path');try{const b=require('bare-runtime')();if(process.platform!=='win32'){fs.chmodSync(b,0o755);fs.mkdirSync('node_modules/.bin',{recursive:true});fs.rmSync('node_modules/.bin/bare',{force:true});fs.symlinkSync(p.relative('node_modules/.bin',b),'node_modules/.bin/bare')}}catch{}\"",
+    "test": "node --test test/bare-player.test.js",
+    "test:bare": "node -e \"const{spawnSync}=require('child_process');const r=spawnSync(require('bare-runtime')(),['test/bare-player.test.js'],{stdio:'inherit'});process.exit(r.status??1)\""
   },
   "imports": {
     "#runtime": {
@@ -29,6 +38,7 @@
     ".": "./index.js",
     "./player": "./lib/player.js",
     "./abi": "./lib/abi.js",
+    "./native-abi": "./lib/native-abi.js",
     "./sources/memory": "./lib/sources/memory.js",
     "./sources/file": {
       "bare": "./lib/sources/file-bare.js",
@@ -39,8 +49,8 @@
       "bare": "./lib/sources/http-bare.js",
       "default": "./lib/sources/http-fetch.js"
     },
-    "./wasm/lite": "./wasm/peartube_web_lite.wasm",
-    "./wasm/full": "./wasm/peartube_web.wasm"
+    "./wasm/lite": "./wasm/bare_player_lite.wasm",
+    "./wasm/full": "./wasm/bare_player.wasm"
   },
   "dependencies": {
     "b4a": "^1.9.0"
