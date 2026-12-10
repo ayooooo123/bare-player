@@ -1,4 +1,5 @@
-export { WasmMediaPlayer, createPlayer } from './lib/player.js'
+export { Player, WasmMediaPlayer, createPlayer } from './lib/player.js'
+export { PlayerError } from './lib/errors.js'
 export { NativeAbi } from './lib/native-abi.js'
 export {
   WasmAbi,
@@ -32,7 +33,7 @@ export {
   decodeSegment
 } from './lib/abi.js'
 export { MemorySource } from './lib/sources/memory.js'
-export { FileSource } from '#source-file'
+export { FileSource } from './lib/sources/file.js'
 export { HyperblobSource } from './lib/sources/hyperblob.js'
 export { HttpRangeSource } from '#source-http'
 export {
@@ -44,3 +45,4 @@ export {
   nowMs,
   createAbortController
 } from '#runtime'
+export { default } from './lib/player.js'
