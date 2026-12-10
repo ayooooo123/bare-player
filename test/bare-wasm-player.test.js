@@ -7,6 +7,7 @@ import {
   HttpRangeSource,
   HyperblobSource,
   MemorySource,
+  NativeAbi,
   STEP,
   STEP_NEED_BYTES,
   STREAM_BLOCK_BYTES,
@@ -16,6 +17,7 @@ import {
   createAbortController,
   createPlayer,
   instantiateModule,
+  loadNativeAddon,
   utf8Encode
 } from '../index.js'
 
@@ -26,6 +28,12 @@ const fsMod = isBare ? (await import('bare-fs')).default : await import('node:fs
 const httpMod = isBare ? (await import('bare-http1')).default : await import('node:http')
 const osMod = isBare ? (await import('bare-os')).default : await import('node:os')
 const pathMod = isBare ? (await import('bare-path')).default : await import('node:path')
+
+const SUPPORTED_NATIVE_HOSTS = new Set(['darwin-arm64', 'linux-x64', 'android-arm64'])
+const hostKey = isBare
+  ? (Bare.Addon && Bare.Addon.host ? Bare.Addon.host : `${osMod.platform()}-${osMod.arch()}`)
+  : `${process.platform}-${process.arch}`
+const expectNativeHost = SUPPORTED_NATIVE_HOSTS.has(hostKey)
 
 const assert = isBare
   ? {
@@ -918,7 +926,8 @@ defineTest(
       // Memory stats before destroy
       const stats = player.memoryStats()
       assert.equal(stats.tier, 'lite')
-      assert.ok(stats.wasmLinearBytes > 0)
+      if (stats.backend === 'wasm') assert.ok(stats.wasmLinearBytes > 0)
+      else assert.equal(stats.wasmLinearBytes, 0)
       assert.ok(stats.cachedBlocks >= 1)
       assert.ok(stats.cachedBytes > 0)
       assert.ok(stats.bytesRead >= fixtures.mkvBytes.byteLength)
@@ -1095,6 +1104,7 @@ defineTest(
       assert.equal(wavPlayer.tier, 'lite')
       const manifest = await wavPlayer.open()
       assert.equal(wavPlayer.tier, 'full', 'WAV must auto-upgrade from lite to full on open()')
+      assert.equal(wavPlayer.backend, 'wasm', 'full upgrade must switch to full WASM backend')
       assert.equal(manifest.tier, 'full')
       assert.equal(manifest.container, 'wav')
 
@@ -1119,11 +1129,23 @@ defineTest(
     try {
       const manifest = await swPlayer.open()
       assert.equal(manifest.tier, 'lite')
+      if (expectNativeHost) {
+        assert.equal(
+          swPlayer.backend,
+          'native',
+          `expected auto backend to open in native lite on ${hostKey}`
+        )
+      }
       const cfg = await swPlayer.configure({ mode: 'software' })
       assert.equal(
         cfg.tier,
         'full',
         'software video decode must auto-upgrade to full on configure()'
+      )
+      assert.equal(
+        swPlayer.backend,
+        'wasm',
+        'software video decode upgrade must transition from lite native to full WASM'
       )
       let frames = 0
       for await (const seg of swPlayer.stream()) {
@@ -1323,6 +1345,135 @@ defineTest(
       abi.close()
       abi.clearAll()
       abi.dispose()
+    }
+  }
+)
+
+defineTest(
+  'Native N-API addon vs WASM parity, concurrent instances, and live HOST_WOULD_BLOCK',
+  async () => {
+    // 1. Explicit WASM backend always reports backend === 'wasm' and wasmLinearBytes > 0
+    const wasmPlayer = createPlayer(new MemorySource(fixtures.mkvBytes, { ext: 'mkv' }), {
+      backend: 'wasm'
+    })
+    let wasmInit = null
+    try {
+      const wm = await wasmPlayer.open()
+      assert.equal(wasmPlayer.backend, 'wasm')
+      assert.equal(wm.container, 'matroska')
+      await wasmPlayer.configure({ mode: 'mse' })
+      wasmPlayer.setMediaBps(4_000_000)
+      wasmPlayer.setNetBps(10_000_000)
+      wasmInit = await wasmPlayer.nextSegment()
+      assert.ok(wasmInit && wasmInit.kind === 'mse-init')
+      assert.ok(wasmPlayer.memoryStats().wasmLinearBytes > 0)
+    } finally {
+      await wasmPlayer.destroy()
+    }
+
+    const addon = loadNativeAddon({ tier: 'lite' })
+    if (expectNativeHost) {
+      assert.ok(addon, `expected native addon to load on supported host ${hostKey}`)
+    } else if (!addon) {
+      return
+    }
+
+    // 2. Native backend produces byte-identical MSE init segment to WASM
+    const nativePlayer = createPlayer(new MemorySource(fixtures.mkvBytes, { ext: 'mkv' }), {
+      backend: 'native'
+    })
+    try {
+      const nm = await nativePlayer.open()
+      assert.equal(nativePlayer.backend, 'native')
+      assert.equal(nm.container, 'matroska')
+      await nativePlayer.configure({ mode: 'mse' })
+      nativePlayer.setMediaBps(4_000_000)
+      nativePlayer.setNetBps(10_000_000)
+      const nativeInit = await nativePlayer.nextSegment()
+      assert.ok(nativeInit && nativeInit.kind === 'mse-init')
+      assert.equal(nativeInit.data.byteLength, wasmInit.data.byteLength)
+      assert.equal(
+        b4a.compare(nativeInit.data, wasmInit.data),
+        0,
+        'native and WASM MSE init segments must be byte-identical'
+      )
+      assert.equal(nativePlayer.memoryStats().backend, 'native')
+      assert.equal(nativePlayer.memoryStats().wasmLinearBytes, 0)
+    } finally {
+      await nativePlayer.destroy()
+    }
+
+    // 3. Concurrent multi-instance isolation (MKV + MP4 interleaved on same thread)
+    const pA = createPlayer(new MemorySource(fixtures.mkvBytes, { ext: 'mkv' }), {
+      backend: 'native'
+    })
+    const pB = createPlayer(new MemorySource(fixtures.mp4Bytes, { ext: 'mp4' }), {
+      backend: 'native'
+    })
+    try {
+      const [mA, mB] = await Promise.all([pA.open(), pB.open()])
+      assert.equal(mA.container, 'matroska')
+      assert.equal(mB.container, 'mp4')
+      await pA.configure({ mode: 'mse' })
+      await pB.configure({ mode: 'mse' })
+
+      const initA = await pA.nextSegment()
+      const initB = await pB.nextSegment()
+      const segA = await pA.nextSegment()
+      const segB = await pB.nextSegment()
+      assert.equal(initA.kind, 'mse-init')
+      assert.equal(initB.kind, 'mse-init')
+      assert.ok(segA && segA.data.byteLength > 0)
+      assert.ok(segB && segB.data.byteLength > 0)
+
+      // Seeking player A must not corrupt player B's stream
+      const landedA = await pA.seek(1.0)
+      assert.ok(landedA >= 0)
+      const nextB = await pB.nextSegment()
+      assert.ok(nextB !== null && nextB.data.byteLength > 0)
+    } finally {
+      await pA.destroy()
+      await pB.destroy()
+    }
+
+    // 4. Live NativeAbi HOST_WOULD_BLOCK -> STEP_NEED_BYTES (-3) + subarray byteOffset check
+    const mkv = fixtures.mkvBytes
+    let hostReadCalls = 0
+    const nAbi = new NativeAbi(addon, {
+      hostStreamLen: () => mkv.byteLength,
+      hostReadAt: () => {
+        hostReadCalls++
+        return HOST_WOULD_BLOCK
+      }
+    })
+    try {
+      nAbi.clearAll()
+      nAbi.setStreamLen(mkv.byteLength)
+      assert.equal(nAbi.cacheBytes(), 0)
+
+      const openEmpty = nAbi.open('mkv')
+      assert.equal(openEmpty.rc, STEP_NEED_BYTES)
+      assert.equal(nAbi.cacheMissOffset(), 0)
+      assert.ok(nAbi.cacheMissLen() > 0)
+      assert.ok(hostReadCalls >= 1)
+
+      // Stage a non-zero byteOffset subarray view into head cache to verify typedarray offset handling
+      const padded = new Uint8Array(mkv.byteLength + 32)
+      padded.fill(0xff)
+      padded.set(mkv, 16)
+      const subView = padded.subarray(16, 16 + mkv.byteLength)
+      const readsBefore = hostReadCalls
+      nAbi.setHead(subView)
+      assert.ok(nAbi.cacheBytes() >= mkv.byteLength)
+
+      const openFull = nAbi.open('mkv')
+      assert.equal(openFull.rc, 0, 'native open must succeed with subarray-backed head cache')
+      assert.equal(openFull.payload.container, 'matroska')
+      assert.equal(hostReadCalls, readsBefore)
+    } finally {
+      nAbi.close()
+      nAbi.clearAll()
+      nAbi.dispose()
     }
   }
 )

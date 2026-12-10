@@ -29,6 +29,7 @@
     ".": "./index.js",
     "./player": "./lib/player.js",
     "./abi": "./lib/abi.js",
+    "./native-abi": "./lib/native-abi.js",
     "./sources/memory": "./lib/sources/memory.js",
     "./sources/file": {
       "bare": "./lib/sources/file-bare.js",

@@ -1,4 +1,5 @@
 export { WasmMediaPlayer, createPlayer } from './lib/player.js'
+export { NativeAbi } from './lib/native-abi.js'
 export {
   WasmAbi,
   STEP,
@@ -37,6 +38,7 @@ export { HttpRangeSource } from '#source-http'
 export {
   compileModule,
   instantiateModule,
+  loadNativeAddon,
   utf8Encode,
   utf8Decode,
   nowMs,

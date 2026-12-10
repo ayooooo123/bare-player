@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Builds size-optimized native N-API prebuilds (Node.js + Holepunch Bare + BareKit)
+# into prebuilds/<platform>-<arch>/bare-player.node.
+#
+# Usage:
+#   ./native/build.sh darwin-arm64
+#   ./native/build.sh linux-x64
+#   ./native/build.sh android-arm64
+set -euo pipefail
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+NATIVE="$ROOT/native"
+TARGET_KEY="${1:-}"
+TIER="${2:-lite}"
+
+if [ -z "$TARGET_KEY" ]; then
+  echo "Usage: $0 <darwin-arm64|linux-x64|android-arm64> [lite|full]" >&2
+  exit 1
+fi
+
+PROFILE="release-lite"
+FEATURES_ARGS="--no-default-features --features lite"
+OUT_NAME="bare-player.node"
+if [ "$TIER" = "full" ]; then
+  PROFILE="release"
+  FEATURES_ARGS="--no-default-features --features full"
+  OUT_NAME="bare-player-full.node"
+fi
+
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
+  SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
+  if [ ! -f "$SYSROOT/lib/rustlib/src/rust/library/Cargo.lock" ] && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
+    export RUSTUP_TOOLCHAIN=nightly
+  fi
+fi
+
+REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$NATIVE=/src"
+COMMON_FLAGS="-Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no -Z location-detail=none -Z fmt-debug=none $REMAP_FLAGS"
+BUILD_STD_ARGS="-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size"
+
+cd "$NATIVE"
+export RUSTC_BOOTSTRAP=1
+
+case "$TARGET_KEY" in
+  darwin-arm64)
+    TRIPLE="aarch64-apple-darwin"
+    ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.dylib"
+    export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-undefined -C link-arg=dynamic_lookup -C link-arg=-Wl,-install_name,@rpath/$OUT_NAME -C link-arg=-Wl,-exported_symbols_list,$NATIVE/exports.darwin -C link-arg=-Wl,-dead_strip"
+    cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
+    OUT_DIR="$ROOT/prebuilds/darwin-arm64"
+    mkdir -p "$OUT_DIR"
+    cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
+    strip -x "$OUT_DIR/$OUT_NAME"
+    install_name_tool -id "@rpath/$OUT_NAME" "$OUT_DIR/$OUT_NAME"
+    codesign --force --sign - "$OUT_DIR/$OUT_NAME" >/dev/null 2>&1 || true
+    ;;
+  linux-x64)
+    TRIPLE="x86_64-unknown-linux-gnu"
+    ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.so"
+    export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--version-script=$NATIVE/exports.map -C link-arg=-Wl,--allow-shlib-undefined"
+    cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
+    OUT_DIR="$ROOT/prebuilds/linux-x64"
+    mkdir -p "$OUT_DIR"
+    cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
+    strip --strip-all "$OUT_DIR/$OUT_NAME"
+    ;;
+  android-arm64)
+    TRIPLE="aarch64-linux-android"
+    NDK_ROOT="${ANDROID_NDK_HOME:-}"
+    if [ -z "$NDK_ROOT" ]; then
+      for cand in "$HOME/Android/Sdk/ndk/27.1.12297006" "$HOME/Android/Sdk/ndk/29.0.14206865" "$HOME/Library/Android/sdk/ndk/27.1.12297006" "$HOME/Library/Android/sdk/ndk/29.0.14206865"; do
+        if [ -d "$cand" ]; then
+          NDK_ROOT="$cand"
+          break
+        fi
+      done
+    fi
+    if [ -z "$NDK_ROOT" ]; then
+      echo "ERROR: ANDROID_NDK_HOME not found" >&2
+      exit 1
+    fi
+    HOST_TAG="linux-x86_64"
+    [ "$(uname -s)" = "Darwin" ] && HOST_TAG="darwin-x86_64"
+    NDK_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+    export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+    export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+    ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.so"
+    export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--pack-dyn-relocs=android -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--version-script=$NATIVE/exports.map -C link-arg=-Wl,--allow-shlib-undefined"
+    cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
+    OUT_DIR="$ROOT/prebuilds/android-arm64"
+    mkdir -p "$OUT_DIR"
+    cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
+    "$NDK_BIN/llvm-strip" --strip-all "$OUT_DIR/$OUT_NAME"
+    ;;
+  *)
+    echo "Unsupported target: $TARGET_KEY" >&2
+    exit 1
+    ;;
+esac
+
+OUT_FILE="$OUT_DIR/$OUT_NAME"
+if [ -n "${HOME:-}" ] && strings "$OUT_FILE" | grep -F "$HOME" >/dev/null 2>&1; then
+  echo "FAIL: local home path leaked into $OUT_FILE" >&2
+  exit 1
+fi
+ls -lh "$OUT_FILE"
+echo "OK: $OUT_FILE built and verified clean"
