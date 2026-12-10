@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Builds size-optimized native N-API prebuilds (Node.js + Holepunch Bare + BareKit)
-# into prebuilds/<platform>-<arch>/bare-player.node.
+# Builds size-optimized native N-API prebuilds (Holepunch Bare + BareKit + Node.js)
+# into prebuilds/<platform>-<arch>/bare-player.bare.
 #
 # Usage:
 #   ./native/build.sh darwin-arm64
+#   ./native/build.sh ios-arm64
 #   ./native/build.sh linux-x64
 #   ./native/build.sh android-arm64
 set -euo pipefail
@@ -14,17 +15,17 @@ TARGET_KEY="${1:-}"
 TIER="${2:-lite}"
 
 if [ -z "$TARGET_KEY" ]; then
-  echo "Usage: $0 <darwin-arm64|linux-x64|android-arm64> [lite|full]" >&2
+  echo "Usage: $0 <darwin-arm64|ios-arm64|linux-x64|android-arm64> [lite|full]" >&2
   exit 1
 fi
 
 PROFILE="release-lite"
 FEATURES_ARGS="--no-default-features --features lite"
-OUT_NAME="bare-player.node"
+OUT_NAME="bare-player.bare"
 if [ "$TIER" = "full" ]; then
   PROFILE="release"
   FEATURES_ARGS="--no-default-features --features full"
-  OUT_NAME="bare-player-full.node"
+  OUT_NAME="bare-player-full.bare"
 fi
 
 if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
@@ -48,6 +49,19 @@ case "$TARGET_KEY" in
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-undefined -C link-arg=dynamic_lookup -C link-arg=-Wl,-install_name,@rpath/$OUT_NAME -C link-arg=-Wl,-exported_symbols_list,$NATIVE/exports.darwin -C link-arg=-Wl,-dead_strip"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
     OUT_DIR="$ROOT/prebuilds/darwin-arm64"
+    mkdir -p "$OUT_DIR"
+    cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
+    strip -x "$OUT_DIR/$OUT_NAME"
+    install_name_tool -id "@rpath/$OUT_NAME" "$OUT_DIR/$OUT_NAME"
+    codesign --force --sign - "$OUT_DIR/$OUT_NAME" >/dev/null 2>&1 || true
+    ;;
+  ios-arm64)
+    TRIPLE="aarch64-apple-ios"
+    export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
+    ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.dylib"
+    export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-undefined -C link-arg=dynamic_lookup -C link-arg=-Wl,-install_name,@rpath/$OUT_NAME -C link-arg=-Wl,-exported_symbols_list,$NATIVE/exports.darwin -C link-arg=-Wl,-dead_strip"
+    cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
+    OUT_DIR="$ROOT/prebuilds/ios-arm64"
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     strip -x "$OUT_DIR/$OUT_NAME"
