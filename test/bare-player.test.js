@@ -29,7 +29,7 @@ const httpMod = isBare ? (await import('bare-http1')).default : await import('no
 const osMod = isBare ? (await import('bare-os')).default : await import('node:os')
 const pathMod = isBare ? (await import('bare-path')).default : await import('node:path')
 
-const SUPPORTED_NATIVE_HOSTS = new Set(['darwin-arm64', 'ios-arm64', 'linux-x64', 'android-arm64'])
+const SUPPORTED_NATIVE_HOSTS = new Set(['darwin-arm64', 'ios-arm64', 'linux-x64', 'android-arm64', 'win32-x64'])
 const hostKey = isBare
   ? (Bare.Addon && Bare.Addon.host ? Bare.Addon.host : `${osMod.platform()}-${osMod.arch()}`)
   : `${process.platform}-${process.arch}`

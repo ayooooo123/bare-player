@@ -4,7 +4,7 @@ Standalone cross-platform JavaScript media player engine. It runs in Holepunch B
 
 ## Features
 
-- **Unified native + WASM dispatch** (`backend: 'auto' | 'native' | 'wasm'`): loads the native Rust `.bare` addon on Bare (via `import.meta.addon` / `Bare.Addon`) and Node.js (`process.dlopen`) when a prebuild is present (`android-arm64`, `darwin-arm64`, `ios-arm64`, `linux-x64`), falls back transparently to WASM in browsers or platforms without a prebuild, and upgrades automatically from `lite` to `full` when a container or software video decoder requires it.
+- **Unified native + WASM dispatch** (`backend: 'auto' | 'native' | 'wasm'`): loads the native Rust `.bare` addon on Bare (via `import.meta.addon` / `Bare.Addon`) and Node.js (`process.dlopen`) when a prebuild is present (`android-arm64`, `darwin-arm64`, `ios-arm64`, `linux-x64`, `win32-x64`), falls back transparently to WASM in browsers or platforms without a prebuild, and upgrades automatically from `lite` to `full` when a container or software video decoder requires it.
 - **Cross-runtime adapters** via package conditional imports (`#runtime`, `#source-file`, `#source-http`) for Bare, Node.js, and browsers.
 - **Pluggable random-access sources**: `MemorySource`, `FileSource`, `HyperblobSource`, and `HttpRangeSource`.
 - **Async non-blocking cache**: handles `HOST_WOULD_BLOCK` / `STEP_NEED_BYTES` misses and deduplicated 2 MiB block fetches cleanly for async sources such as Hyperblobs and HTTP Range servers.
@@ -141,6 +141,7 @@ Rebuild native `.bare` prebuilds with:
 ./native/build.sh ios-arm64
 ./native/build.sh linux-x64
 ./native/build.sh android-arm64
+./native/build.sh win32-x64
 ```
 
 ## License

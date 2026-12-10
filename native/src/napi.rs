@@ -19,11 +19,11 @@ const _: () = assert!(core::mem::size_of::<StepSlot>() == 88);
 // ---- Node-API v8 opaque types & constants ----
 
 #[repr(C)]
-struct NapiEnvOpaque {
+pub struct NapiEnvOpaque {
     _private: [u8; 0],
 }
 #[repr(C)]
-struct NapiValueOpaque {
+pub struct NapiValueOpaque {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -57,7 +57,82 @@ const NAPI_BIGINT: i32 = 9;
 
 const NAPI_UINT8_ARRAY: i32 = 1;
 
-unsafe extern "C" {
+macro_rules! define_napi_imports {
+    (
+        $(
+            fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) -> $ret:ty ;
+        )*
+    ) => {
+        #[cfg(not(target_os = "windows"))]
+        unsafe extern "C" {
+            $(
+                fn $name ( $( $arg : $ty ),* ) -> $ret ;
+            )*
+        }
+
+        #[cfg(target_os = "windows")]
+        mod win_napi {
+            use super::*;
+            use core::sync::atomic::{AtomicPtr, Ordering};
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+                fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+                fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+            }
+
+            fn resolve_host_symbol(sym: &'static [u8]) -> *mut c_void {
+                let cname = sym.as_ptr() as *const c_char;
+                let exe = unsafe { GetModuleHandleW(ptr::null()) };
+                if !exe.is_null() {
+                    let p = unsafe { GetProcAddress(exe, cname) };
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                for dll in [
+                    b"bare.dll\0".as_slice(),
+                    b"libbare.dll\0".as_slice(),
+                    b"node.dll\0".as_slice(),
+                    b"libnode.dll\0".as_slice(),
+                ] {
+                    let h = unsafe { GetModuleHandleA(dll.as_ptr() as *const c_char) };
+                    if !h.is_null() {
+                        let p = unsafe { GetProcAddress(h, cname) };
+                        if !p.is_null() {
+                            return p;
+                        }
+                    }
+                }
+                ptr::null_mut()
+            }
+
+            $(
+                #[inline]
+                pub(super) unsafe fn $name ( $( $arg : $ty ),* ) -> $ret {
+                    static PTR: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+                    let mut p = PTR.load(Ordering::Relaxed);
+                    if p.is_null() {
+                        p = resolve_host_symbol(concat!(stringify!($name), "\0").as_bytes());
+                        if p.is_null() {
+                            return -1;
+                        }
+                        PTR.store(p, Ordering::Relaxed);
+                    }
+                    let f: unsafe extern "C" fn( $( $ty ),* ) -> $ret =
+                        unsafe { core::mem::transmute(p) };
+                    unsafe { f( $( $arg ),* ) }
+                }
+            )*
+        }
+
+        #[cfg(target_os = "windows")]
+        use win_napi::*;
+    };
+}
+
+define_napi_imports! {
     fn napi_create_function(
         env: NapiEnv,
         utf8name: *const c_char,
