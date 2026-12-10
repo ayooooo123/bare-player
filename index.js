@@ -33,7 +33,7 @@ export {
   decodeSegment
 } from './lib/abi.js'
 export { MemorySource } from './lib/sources/memory.js'
-export { FileSource } from './lib/sources/file.js'
+export { FileSource } from '#source-file'
 export { HyperblobSource } from './lib/sources/hyperblob.js'
 export { HttpRangeSource } from '#source-http'
 export {

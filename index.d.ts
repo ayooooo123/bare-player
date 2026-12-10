@@ -181,6 +181,7 @@ export class PlayerError extends Error {
   static ENGINE(msg: string): PlayerError
   static MAX_RETRIES(msg?: string): PlayerError
   static MAX_STEPS(msg?: string): PlayerError
+  static UNSUPPORTED(msg?: string): PlayerError
 }
 
 export class Player {

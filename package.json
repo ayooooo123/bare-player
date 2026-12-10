@@ -46,6 +46,10 @@
       "browser": "./lib/runtime-browser.js",
       "default": "./lib/runtime-node.js"
     },
+    "#source-file": {
+      "browser": "./lib/sources/file-browser.js",
+      "default": "./lib/sources/file.js"
+    },
     "#source-http": {
       "bare": "./lib/sources/http-bare.js",
       "default": "./lib/sources/http-fetch.js"
