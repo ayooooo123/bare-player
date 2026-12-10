@@ -1,7 +1,7 @@
 import fs from '#fs'
 import os from '#os'
 import path from '#path'
-import { MemorySource, Player, nowMs } from './index.js'
+import { FileSource, MemorySource, Player, nowMs } from './index.js'
 import { createBenchmarkMkv } from './test/helpers/fixtures.js'
 
 const argv =
@@ -19,11 +19,13 @@ function parseArgs(args) {
     durationSec: 180,
     rounds: 5,
     seeks: 20,
-    json: false
+    json: false,
+    compareFfmpeg: false
   }
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
     if (a === '--json') opts.json = true
+    else if (a === '--compare-ffmpeg') opts.compareFfmpeg = true
     else if (a === '--file' && args[i + 1]) opts.file = args[++i]
     else if (a === '--duration' && args[i + 1]) {
       opts.durationSec = Math.max(5, Number(args[++i]) | 0)
@@ -192,6 +194,99 @@ function fmt(n, digits = 2) {
   return Number.isFinite(n) ? n.toFixed(digits) : '-'
 }
 
+async function benchFfmpegComparison(bytes, ext, rounds) {
+  if (typeof globalThis.Bare === 'object' && globalThis.Bare) return null
+  const cp = await import('node:child_process')
+  let version = null
+  try {
+    const out = cp.execFileSync('ffmpeg', ['-version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    version = out.split('\n')[0].trim()
+  } catch {
+    return null
+  }
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `bare-player-bench-${Date.now()}-${Math.random().toString(16).slice(2)}.${ext}`
+  )
+  fs.writeFileSync(tmpFile, bytes)
+  try {
+    const runFilePlayer = async (backend) => {
+      const t0 = nowMs()
+      const p = new Player(new FileSource(tmpFile, { ext }), {
+        backend,
+        tier: 'lite',
+        ownSource: true
+      })
+      try {
+        const m = await p.open()
+        await p.configure({ mode: m.mseType ? 'mse' : 'software', subtitle: false })
+        let outBytes = 0
+        for await (const seg of p.stream()) if (seg.data) outBytes += seg.data.byteLength
+        return { elapsedMs: nowMs() - t0, outBytes }
+      } finally {
+        await p.destroy()
+      }
+    }
+    const runFfmpeg = (threads) => {
+      const args = [
+        '-v',
+        'error',
+        '-nostdin',
+        ...(threads ? ['-threads', String(threads)] : []),
+        '-i',
+        tmpFile,
+        '-map',
+        '0:v:0',
+        '-c:v',
+        'copy',
+        '-movflags',
+        '+frag_keyframe+empty_moov+default_base_moof',
+        '-f',
+        'mp4',
+        '/dev/null',
+        '-map',
+        '0:a:0',
+        '-c:a',
+        'pcm_f32le',
+        '-f',
+        'f32le',
+        '/dev/null'
+      ]
+      const t0 = nowMs()
+      cp.execFileSync('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+      return { elapsedMs: nowMs() - t0 }
+    }
+
+    await runFilePlayer('native')
+    await runFilePlayer('wasm')
+    runFfmpeg(1)
+    runFfmpeg(0)
+
+    const nativeTimes = []
+    const wasmTimes = []
+    const ff1Times = []
+    const ffAutoTimes = []
+    for (let r = 0; r < rounds; r++) {
+      nativeTimes.push((await runFilePlayer('native')).elapsedMs)
+      wasmTimes.push((await runFilePlayer('wasm')).elapsedMs)
+      ff1Times.push(runFfmpeg(1).elapsedMs)
+      ffAutoTimes.push(runFfmpeg(0).elapsedMs)
+    }
+    return {
+      version,
+      nativeFileMs: statsOf(nativeTimes),
+      wasmFileMs: statsOf(wasmTimes),
+      ffmpegSingleThreadMs: statsOf(ff1Times),
+      ffmpegAutoThreadsMs: statsOf(ffAutoTimes)
+    }
+  } finally {
+    fs.rmSync(tmpFile, { force: true })
+  }
+}
+
 const opts = parseArgs(argv)
 const mediaBytes = opts.file ? fs.readFileSync(opts.file) : createBenchmarkMkv(opts.durationSec)
 const ext = opts.file ? path.extname(opts.file).replace(/^\./, '').toLowerCase() || 'mkv' : 'mkv'
@@ -292,7 +387,8 @@ const report = {
     wasmLinearBytes: refWasm.wasmLinearBytes,
     nativeCachedBytes: refNative.cachedBytes,
     wasmCachedBytes: refWasm.cachedBytes
-  }
+  },
+  ffmpeg: opts.compareFfmpeg ? await benchFfmpegComparison(mediaBytes, ext, opts.rounds) : null
 }
 
 if (opts.json) {
@@ -323,4 +419,21 @@ if (opts.json) {
   console.log(
     `| WASM linear heap | 0 MiB | ${fmt(report.memory.wasmLinearBytes / (1024 * 1024), 2)} MiB | - |`
   )
+  if (report.ffmpeg) {
+    const ff = report.ffmpeg
+    console.log('')
+    console.log(`FFmpeg CLI comparison (FileSource vs ${ff.version}, n=${opts.rounds}):`)
+    console.log('| Engine | Median wall time | Throughput (out) | Real-time speed |')
+    console.log('| --- | ---: | ---: | ---: |')
+    const row = (label, med) =>
+      `| ${label} | ${fmt(med)} ms | ${fmt(outMiB / (med / 1000), 1)} MiB/s | ${fmt(mediaDuration / (med / 1000), 0)}x RT |`
+    console.log(row('`bare-player` native `.bare` (1 thread, in-process)', ff.nativeFileMs.median))
+    console.log(row('`bare-player` WASM `lite` (1 thread, in-process)', ff.wasmFileMs.median))
+    console.log(
+      row('`ffmpeg` CLI (`-threads 1`, includes process spawn)', ff.ffmpegSingleThreadMs.median)
+    )
+    console.log(
+      row('`ffmpeg` CLI (default threads, includes process spawn)', ff.ffmpegAutoThreadsMs.median)
+    )
+  }
 }

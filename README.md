@@ -169,39 +169,52 @@ bare examples/bare-p2p/index.js [path/to/video.mkv]
 
 Stores a media file (or generated sample MKV) in `corestore` + `hyperblobs`, streams fMP4 segments through `HyperblobSource`, seeks, and prints cache statistics. Runs in both Bare and Node.js.
 
+## Comparison
+
+`bare-player` complements hardware video decoders (browser MSE / WebCodecs or OS decoders) by bringing a tiny, memory-safe container + audio + subtitle engine everywhere JavaScript runs:
+
+| Engine                               | Footprint (unpacked)                                           | MKV / TS / FLAC / AC-3 / DTS / TrueHD          | SRT / ASS / PGS subs | Browser + Bare + Node              | Direct P2P (`Hyperblobs`, no HTTP proxy) | Safe-Rust codecs (no C/C++)        |
+| ------------------------------------ | -------------------------------------------------------------- | ---------------------------------------------- | -------------------- | ---------------------------------- | ---------------------------------------- | ---------------------------------- |
+| **`bare-player`** (`lite` + `.bare`) | **2.4 MB** (+ 2.1 MB platform `.bare`, optional 9.5 MB `full`) | Yes                                            | Yes                  | Yes                                | Yes                                      | Yes                                |
+| Browser `<video>` (HTML5)            | Built-in                                                       | No (MP4/WebM subset only)                      | WebVTT only          | Browser only                       | No                                       | No (C++)                           |
+| AVPlayer (iOS / macOS)               | Built-in                                                       | No (no MKV/WebM/DTS/TrueHD)                    | No ASS/PGS           | Apple OS only                      | No                                       | No (Obj-C/C++)                     |
+| ExoPlayer / Media3 (Android)         | ~2-4 MB AAR                                                    | Partial (needs FFmpeg ext for AC-3/DTS/TrueHD) | Partial              | Android only                       | Custom `DataSource`                      | Java/Kotlin (+ JNI C)              |
+| `@ffmpeg/core` (`0.12.10` WASM)      | **64.7 MB** (`npm view @ffmpeg/core`)                          | Yes                                            | Manual extract       | Browser / Node (no BareKit native) | Whole-file VFS copy                      | No (C/asm; threads need COOP/COEP) |
+| `libVLC`                             | ~40-60 MB / platform                                           | Yes                                            | Yes                  | Native only (no browser/WASM)      | Custom callbacks                         | No (C/C++)                         |
+
 ## Benchmarks
 
-Reproduce locally on the built-in 180 s MKV workload (H.264 + 48 kHz stereo FLAC + SRT, 28.18 MiB output, alternating `A/B/B/A`, `n=10` per backend, byte-identical 64-bit FNV-1a parity check `788a3111f8c23fa3`):
+Reproduce locally against your installed `ffmpeg` or your own media file (alternating `A/B/B/A`, byte-identical 64-bit FNV-1a output parity check across native `.bare` and WASM `lite`):
 
 ```
 npm run bench
-node bench.js --file /path/to/video.mkv
+node bench.js --duration 600 --compare-ffmpeg
+node bench.js --file /path/to/video.mkv --compare-ffmpeg
 ```
 
-### Bare v1.38.0 (Native `.bare` vs WASM `lite`, median of `n=10`)
+### Head-to-Head vs Native C `ffmpeg 9.0.2` (Apple M1 Pro, `darwin-arm64`, `FileSource`, Node 24.18)
 
-| Platform / CPU                          | Operation                            |        Native `.bare` |           WASM `lite` | Native speedup |
-| --------------------------------------- | ------------------------------------ | --------------------: | --------------------: | -------------: |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Cold open + probe (`noCache`)        |               1.03 ms |               3.52 ms |      **3.40x** |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Full remux + FLAC decode (180 s)     |  29.62 ms (951 MiB/s) |  34.89 ms (808 MiB/s) |      **1.18x** |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Random seek + 1st segment (20 seeks) |         0.227 ms/seek |         0.261 ms/seek |      **1.15x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Cold open + probe (`noCache`)        |               2.33 ms |               8.84 ms |      **3.79x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Full remux + FLAC decode (180 s)     | 101.80 ms (277 MiB/s) | 170.40 ms (165 MiB/s) |      **1.67x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Random seek + 1st segment (20 seeks) |         0.439 ms/seek |         0.797 ms/seek |      **1.82x** |
-| Both platforms                          | WASM linear heap                     |             **0 MiB** |              2.38 MiB |              - |
+Same MKV input on disk (H.264 video remuxed to fragmented MP4 + 48 kHz stereo FLAC decoded to 32-bit float PCM, `n=5` median after warmup, load 8.3):
 
-### Node.js 24.18.0 (Native `.bare` vs WASM `lite`, median of `n=10`)
+| Workload                  | Engine                                                    | Median wall time | Output throughput | Real-time speed |
+| ------------------------- | --------------------------------------------------------- | ---------------: | ----------------: | --------------: |
+| 180 s MKV (28.18 MiB out) | `bare-player` native `.bare` (1 thread, in-process)       |     **29.04 ms** |       970.5 MiB/s |       6,198x RT |
+| 180 s MKV (28.18 MiB out) | `bare-player` WASM `lite` (1 thread, in-process)          |         29.66 ms |       950.1 MiB/s |       6,068x RT |
+| 180 s MKV (28.18 MiB out) | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |         46.99 ms |       599.7 MiB/s |       3,830x RT |
+| 180 s MKV (28.18 MiB out) | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |         46.45 ms |       606.7 MiB/s |       3,875x RT |
+| 600 s MKV (93.94 MiB out) | `bare-player` native `.bare` (1 thread, in-process)       |         89.64 ms | **1,048.0 MiB/s** |   **6,694x RT** |
+| 600 s MKV (93.94 MiB out) | `bare-player` WASM `lite` (1 thread, in-process)          |         96.52 ms |       973.3 MiB/s |       6,216x RT |
+| 600 s MKV (93.94 MiB out) | `ffmpeg 9.0.2` CLI (`-threads 1`, incl. process spawn)    |         53.11 ms |     1,768.8 MiB/s |      11,298x RT |
+| 600 s MKV (93.94 MiB out) | `ffmpeg 9.0.2` CLI (default threads, incl. process spawn) |     **47.04 ms** |     1,996.9 MiB/s |      12,755x RT |
 
-| Platform / CPU                          | Operation                        |        Native `.bare` |          WASM `lite` | Native speedup |
-| --------------------------------------- | -------------------------------- | --------------------: | -------------------: | -------------: |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Cold open + probe (`noCache`)    |               0.48 ms |              4.47 ms |      **9.32x** |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Warm open + probe                |               0.18 ms |              0.68 ms |      **3.85x** |
-| `darwin-arm64` (Apple M1 Pro, load 6.2) | Full remux + FLAC decode (180 s) |  28.93 ms (974 MiB/s) | 32.28 ms (873 MiB/s) |      **1.12x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Cold open + probe (`noCache`)    |               1.44 ms |             27.75 ms |     **19.22x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Warm open + probe                |               1.06 ms |              5.50 ms |      **5.17x** |
-| `linux-x64` (Intel i7-10710U, load 3.0) | Full remux + FLAC decode (180 s) | 121.13 ms (233 MiB/s) | 98.47 ms (286 MiB/s) |        0.81x\* |
+In-process `bare-player` avoids CLI process spawn overhead on shorter streams (**29 ms vs 46 ms** on 180 s) and sustains **>1.0 GiB/s (~6,700x real-time)** on a 10-minute stream in pure safe Rust compiled for minimum binary size (`opt-level = "z"`), within 1.7x of single-threaded native C/NEON FFmpeg.
 
-\*On Node.js `linux-x64`, size-optimized `release-lite` (`opt-level = "z"`) plus per-segment N-API buffer copies can trail V8's TurboFan WASM JIT on long steady-state streams while still avoiding the 27.75 ms WASM compile cost and 2.38 MiB linear heap. On Bare (`bare-wasm`), native `.bare` leads across every metric.
+### Interactive Latency & Runtime Footprint (Bare v1.38.0, 180 s MKV, `n=10`)
+
+| Platform / CPU                          | Cold open (`.bare` / WASM) |          Full remux + FLAC decode | Random seek (20 seeks) |        WASM heap |
+| --------------------------------------- | -------------------------: | --------------------------------: | ---------------------: | ---------------: |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) |          1.03 ms / 3.52 ms |   29.62 ms (951 MiB/s) / 34.89 ms |    0.227 ms / 0.261 ms | 0 MiB / 2.38 MiB |
+| `linux-x64` (Intel i7-10710U, load 3.0) |          2.33 ms / 8.84 ms | 101.80 ms (277 MiB/s) / 170.40 ms |    0.439 ms / 0.797 ms | 0 MiB / 2.38 MiB |
 
 ## License
 
