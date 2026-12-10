@@ -139,11 +139,17 @@ For exotic containers (WAV, AVI, FLV, etc.) or software video decoding, install 
 npm i bare-player-full
 ```
 
-To rebuild a prebuild from `native/`:
+To rebuild a prebuild from `native/` (pure-Rust crates pinned in `native/Cargo.toml` and `native/Cargo.lock`):
 
 ```
 ./native/build.sh <android-arm64|darwin-arm64|ios-arm64|linux-x64|win32-x64>
 ```
+
+| Package                              |  Packed | Unpacked | Contents                                            |
+| ------------------------------------ | ------: | -------: | --------------------------------------------------- |
+| `bare-player`                        |  1.1 MB |   2.4 MB | JS API, sources, types, `lite` WASM fallback        |
+| `bare-player-<os>-<arch>` (optional) | ~1.4 MB |  ~2.1 MB | Single-platform native `.bare` N-API addon          |
+| `bare-player-full` (optional)        |  4.1 MB |   9.5 MB | Full WASM engine (all containers + SW video decode) |
 
 ## Examples
 
@@ -162,6 +168,40 @@ bare examples/bare-p2p/index.js [path/to/video.mkv]
 ```
 
 Stores a media file (or generated sample MKV) in `corestore` + `hyperblobs`, streams fMP4 segments through `HyperblobSource`, seeks, and prints cache statistics. Runs in both Bare and Node.js.
+
+## Benchmarks
+
+Reproduce locally on the built-in 180 s MKV workload (H.264 + 48 kHz stereo FLAC + SRT, 28.18 MiB output, alternating `A/B/B/A`, `n=10` per backend, byte-identical 64-bit FNV-1a parity check `788a3111f8c23fa3`):
+
+```
+npm run bench
+node bench.js --file /path/to/video.mkv
+```
+
+### Bare v1.38.0 (Native `.bare` vs WASM `lite`, median of `n=10`)
+
+| Platform / CPU                          | Operation                            |        Native `.bare` |           WASM `lite` | Native speedup |
+| --------------------------------------- | ------------------------------------ | --------------------: | --------------------: | -------------: |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Cold open + probe (`noCache`)        |               1.03 ms |               3.52 ms |      **3.40x** |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Full remux + FLAC decode (180 s)     |  29.62 ms (951 MiB/s) |  34.89 ms (808 MiB/s) |      **1.18x** |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Random seek + 1st segment (20 seeks) |         0.227 ms/seek |         0.261 ms/seek |      **1.15x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Cold open + probe (`noCache`)        |               2.33 ms |               8.84 ms |      **3.79x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Full remux + FLAC decode (180 s)     | 101.80 ms (277 MiB/s) | 170.40 ms (165 MiB/s) |      **1.67x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Random seek + 1st segment (20 seeks) |         0.439 ms/seek |         0.797 ms/seek |      **1.82x** |
+| Both platforms                          | WASM linear heap                     |             **0 MiB** |              2.38 MiB |              - |
+
+### Node.js 24.18.0 (Native `.bare` vs WASM `lite`, median of `n=10`)
+
+| Platform / CPU                          | Operation                        |        Native `.bare` |          WASM `lite` | Native speedup |
+| --------------------------------------- | -------------------------------- | --------------------: | -------------------: | -------------: |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Cold open + probe (`noCache`)    |               0.48 ms |              4.47 ms |      **9.32x** |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Warm open + probe                |               0.18 ms |              0.68 ms |      **3.85x** |
+| `darwin-arm64` (Apple M1 Pro, load 6.2) | Full remux + FLAC decode (180 s) |  28.93 ms (974 MiB/s) | 32.28 ms (873 MiB/s) |      **1.12x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Cold open + probe (`noCache`)    |               1.44 ms |             27.75 ms |     **19.22x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Warm open + probe                |               1.06 ms |              5.50 ms |      **5.17x** |
+| `linux-x64` (Intel i7-10710U, load 3.0) | Full remux + FLAC decode (180 s) | 121.13 ms (233 MiB/s) | 98.47 ms (286 MiB/s) |        0.81x\* |
+
+\*On Node.js `linux-x64`, size-optimized `release-lite` (`opt-level = "z"`) plus per-segment N-API buffer copies can trail V8's TurboFan WASM JIT on long steady-state streams while still avoiding the 27.75 ms WASM compile cost and 2.38 MiB linear heap. On Bare (`bare-wasm`), native `.bare` leads across every metric.
 
 ## License
 

@@ -68,7 +68,10 @@
     "lint": "prettier --check . && lunte",
     "test": "npm run test:bare && npm run test:node",
     "test:bare": "brittle-bare test.js",
-    "test:node": "brittle-node test.js"
+    "test:node": "brittle-node test.js",
+    "bench": "npm run bench:bare && npm run bench:node",
+    "bench:bare": "bare bench.js",
+    "bench:node": "node bench.js"
   },
   "repository": {
     "type": "git",
