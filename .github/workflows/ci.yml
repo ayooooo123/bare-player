@@ -7,7 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,27 +21,3 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run test:bare
-
-  build-win32:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - name: Install Rust nightly with rust-src
-        shell: bash
-        run: |
-          rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-pc-windows-msvc
-          rustup default nightly
-      - name: Build win32-x64 .bare prebuild
-        shell: bash
-        run: ./native/build.sh win32-x64
-      - run: npm ci
-      - run: npm test
-      - run: npm run test:bare
-      - uses: actions/upload-artifact@v4
-        with:
-          name: win32-x64-prebuild
-          path: prebuilds/win32-x64/bare-player.bare
