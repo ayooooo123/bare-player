@@ -3,7 +3,6 @@
   "version": "0.1.0",
   "description": "Cross-platform media player engine for Bare, BareKit, Node.js, and browsers",
   "type": "module",
-  "addon": true,
   "exports": {
     "./package": "./package.json",
     ".": {
@@ -21,8 +20,7 @@
       "bare": "./lib/sources/http-bare.js",
       "default": "./lib/sources/http-fetch.js"
     },
-    "./wasm/lite": "./wasm/bare_player_lite.wasm",
-    "./wasm/full": "./wasm/bare_player.wasm"
+    "./wasm/lite": "./wasm/bare_player_lite.wasm"
   },
   "imports": {
     "#fs": {
@@ -60,8 +58,10 @@
     "index.d.ts",
     "PrivacyInfo.xcprivacy",
     "lib",
-    "prebuilds",
-    "wasm"
+    "wasm/bare_player_lite.wasm"
+  ],
+  "workspaces": [
+    "npm/*"
   ],
   "scripts": {
     "format": "prettier --write . && lunte --fix",
@@ -90,10 +90,18 @@
     "bare-https": "^4.0.0",
     "bare-url": "^2.2.0"
   },
+  "optionalDependencies": {
+    "bare-player-android-arm64": "0.1.0",
+    "bare-player-darwin-arm64": "0.1.0",
+    "bare-player-ios-arm64": "0.1.0",
+    "bare-player-linux-x64": "0.1.0",
+    "bare-player-win32-x64": "0.1.0"
+  },
   "devDependencies": {
     "bare": "1.38.0",
     "bare-os": "^3.9.4",
     "bare-path": "^3.1.3",
+    "bare-player-full": "0.1.0",
     "bare-runtime": "1.38.0",
     "brittle": "^4.6.1",
     "corestore": "^7.0.0",
@@ -104,10 +112,14 @@
     "prettier-config-holepunch": "^2.0.0"
   },
   "peerDependencies": {
+    "bare-player-full": "^0.1.0",
     "bare-wasm": "^0.1.1",
     "hypercore-byte-stream": "^2.0.0"
   },
   "peerDependenciesMeta": {
+    "bare-player-full": {
+      "optional": true
+    },
     "bare-wasm": {
       "optional": true
     },

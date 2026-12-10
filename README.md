@@ -123,21 +123,45 @@ Return active `backend`, `tier`, `wasmLinearBytes`, `cachedBlocks`, `cachedBytes
 
 Abort in-flight fetches, release engine memory, and close the source when `ownSource` is `true`.
 
-## Prebuilds
+## Prebuilds & Full Tier
 
-Bundled `.bare` prebuilds cover:
+Native `.bare` prebuilds ship as per-platform optional packages so `npm i bare-player` only installs your target platform plus the `lite` WASM fallback:
 
-- `android-arm64`
-- `darwin-arm64`
-- `ios-arm64`
-- `linux-x64`
-- `win32-x64`
+- `bare-player-android-arm64`
+- `bare-player-darwin-arm64`
+- `bare-player-ios-arm64`
+- `bare-player-linux-x64`
+- `bare-player-win32-x64`
+
+For exotic containers (WAV, AVI, FLV, etc.) or software video decoding, install the optional `full` WebAssembly tier:
+
+```
+npm i bare-player-full
+```
 
 To rebuild a prebuild from `native/`:
 
 ```
 ./native/build.sh <android-arm64|darwin-arm64|ios-arm64|linux-x64|win32-x64>
 ```
+
+## Examples
+
+### Browser MSE Player (zero build)
+
+```
+node examples/browser/server.js
+```
+
+Open `http://127.0.0.1:4173/examples/browser/` to drag and drop local MKV/MP4/TS/WAV files or play the built-in MKV (`lite`) and WAV (auto `full`) samples.
+
+### Bare P2P Hyperblobs Streaming
+
+```
+bare examples/bare-p2p/index.js [path/to/video.mkv]
+```
+
+Stores a media file (or generated sample MKV) in `corestore` + `hyperblobs`, streams fMP4 segments through `HyperblobSource`, seeks, and prints cache statistics. Runs in both Bare and Node.js.
 
 ## License
 
