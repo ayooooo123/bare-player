@@ -983,7 +983,6 @@ unsafe extern "C" fn fn_copy_out(env: NapiEnv, info: NapiCallbackInfo) -> NapiVa
         return ta;
     };
     let _g = unsafe { ActiveGuard::enter(env, inst) };
-    let src_ptr = abi::pt_out_ptr();
     let len = abi::pt_out_len();
     let mut ab: NapiValue = ptr::null_mut();
     let mut ab_data: *mut c_void = ptr::null_mut();
@@ -991,10 +990,11 @@ unsafe extern "C" fn fn_copy_out(env: NapiEnv, info: NapiCallbackInfo) -> NapiVa
     if unsafe { napi_create_arraybuffer(env, len, &mut ab_data, &mut ab) } != NAPI_OK {
         return unsafe { js_undefined(env) };
     }
-    if len > 0 && !src_ptr.is_null() && !ab_data.is_null() {
-        unsafe {
-            ptr::copy_nonoverlapping(src_ptr, ab_data as *mut u8, len);
-        }
+    if len > 0 && !ab_data.is_null() {
+        // SAFETY: the new ArrayBuffer contains len initialized bytes, writable
+        // exclusively here until the typed array is returned to JS.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ab_data.cast::<u8>(), len) };
+        STATE.with(|cell| cell.borrow().out_buf.copy_to(dst));
     }
     unsafe {
         napi_create_typedarray(env, NAPI_UINT8_ARRAY, len, ab, 0, &mut ta);

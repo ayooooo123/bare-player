@@ -101,7 +101,9 @@ Async iterator over all segments until EOF.
 
 #### `const pts = await player.seek(timeSec[, options])`
 
-Seek to `timeSec` (seconds) and return the landed presentation timestamp.
+By default, `seek` returns the time of the keyframe where playback restarts. For a precise seek in software mode, use `await player.seek(timeSec, { snapKeyframe: false })`. This returns the requested time in seconds. Read `pts` on the next video segment for the actual picture time.
+
+When you build the engine from source, a short backward seek can reuse a picture from the previous seek. This speeds up the preview. When playback resumes, the decoder still needs to rebuild its references before it can deliver the next picture.
 
 #### `player.selectSubtitle(streamIndex[, currentTimeSec])`
 
@@ -144,6 +146,8 @@ To rebuild a prebuild from `native/` (pure-Rust crates pinned in `native/Cargo.t
 ```
 ./native/build.sh <android-arm64|darwin-arm64|ios-arm64|linux-x64|win32-x64>
 ```
+
+For CPU decoding on Linux x64, run `FFMPEG_DIR=/path/to/prefix ./native/build.sh linux-x64 ffmpeg` with FFmpeg headers and shared libraries for H.264, HEVC and AV1 (libdav1d). Make those libraries available to the loader at runtime. Pass `backend: 'native'`, `tier: 'full'` and `nativePath` set to the absolute path of `native/target/x86_64-unknown-linux-gnu/release/bare-player-ffmpeg.bare`. Select `mode: 'software'` when you configure the player. The published prebuilds and WASM tiers do not require FFmpeg.
 
 | Package                              |  Packed | Unpacked | Contents                                            |
 | ------------------------------------ | ------: | -------: | --------------------------------------------------- |

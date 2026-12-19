@@ -68,7 +68,7 @@ pub extern "C" fn pt_step_slot_ptr() -> *const u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_out_ptr() -> *const u8 {
-    STATE.with(|c| c.borrow().out_buf.as_ptr())
+    STATE.with(|c| c.borrow_mut().out_buf.contiguous_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -783,6 +783,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             mse_min_dts: 0,
             mse_started: false,
             seek_target: None,
+            scrub: scrub::Cache::default(),
             audio_seek_target: None,
             preseek_mlp_gop: Vec::new(),
             demux_eof: false,
@@ -824,6 +825,10 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
             standby.set_active_streams(&active);
         }
         sess.rebuild_decoders();
+        #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+        if sess.video_mode == VideoOutputMode::Software && sess.video_idx.is_some() && sess.video_dec.is_none() {
+            return set_json_error(&mut st, "Cannot open the selected software video decoder");
+        }
         #[cfg(not(feature = "full"))]
         {
             let sw_video_missing = sess.video_mode == VideoOutputMode::Software
@@ -1324,6 +1329,14 @@ fn seek_session_inner(
         }
     });
     sess.reset_decoders_for_seek();
+    if snap_keyframe == 0 && sess.video_mode == VideoOutputMode::Software
+        && !sess.video_hidden && sess.container != "avi"
+        && sess.video_meta.is_some_and(|vm| vm.time_base.is_valid())
+    {
+        sess.scrub.pending = Some(effective);
+    } else {
+        sess.scrub = scrub::Cache::default();
+    }
     sess.audio_needs_fade_in = true;
     sess.controller.reset_for_seek(
         effective,
@@ -1963,7 +1976,7 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
         }
         Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
             sess.controller.on_video_frame(pts);
-            st.out_buf = OutBytes::Owned(data);
+            st.out_buf = data;
             st.out_pts = pts;
             st.out_w = w;
             st.out_h = h;
@@ -2081,7 +2094,7 @@ pub extern "C" fn pt_step_fast(
             dur: st.out_dur,
             max_evict_cap,
             reserved_f64: 0.0,
-            ptr: st.out_buf.as_ptr() as usize as u32,
+            ptr: st.out_buf.slot_ptr() as usize as u32,
             len: st.out_buf.len() as u32,
             w: st.out_w,
             h: st.out_h,
@@ -2195,6 +2208,89 @@ mod tests {
             head.resize(64 * 1024, 0);
         }
         (head, seg_data_off)
+    }
+
+    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    fn open_software_mkv(args: &[&str]) {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .args(args)
+            .args(["-f", "matroska", "-"])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let clip = out.stdout;
+        let size = clip.len() as u64;
+        ffi::test_host::install(size, move |offset, dst| {
+            let src = clip.get(offset as usize..).unwrap_or_default();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as isize
+        });
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(size);
+        assert_eq!(unsafe { pt_open(b"mkv".as_ptr(), 3) }, 0);
+        assert_eq!(pt_configure(0, -1, -1, MODE_SOFTWARE), 0);
+    }
+
+    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    #[test]
+    fn exact_seek_keeps_long_preroll_and_resumes_after_a_cached_preview() {
+        open_software_mkv(&["testsrc2=s=64x48:r=50", "-frames:v", "200", "-c:v", "libx264",
+            "-bf", "0", "-g", "300", "-sc_threshold", "0"]);
+        let mut truth = Vec::new();
+        for _ in 0..200 {
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            truth.push(unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) }.to_vec());
+        }
+        assert_eq!(pt_step(), STEP_EOF);
+        // One keyframe at zero. The 64-picture limit evicts the early target.
+        for (target, i, cached) in [(2.6, 130, false), (2.1, 105, true), (2.051, 103, true), (0.2, 10, false)] {
+            assert_eq!(pt_seek_ex(target, 0, 0), 0);
+            for j in [i, i + 1] {
+                assert_eq!(pt_step(), STEP_VIDEO_YUV420, "seek to {target}");
+                assert!((pt_out_pts() - j as f64 / 50.0).abs() < 1e-6, "pts={}", pt_out_pts());
+                let bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+                assert_eq!(bytes, truth[j], "frame {j}");
+                STATE.with(|cell| {
+                    let st = cell.borrow();
+                    let sess = st.session.as_ref().unwrap();
+                    assert_eq!(!sess.video_seeded, cached && j == i, "unexpected decode at {target}");
+                });
+            }
+        }
+        assert_eq!(pt_seek_ex(3.99, 0, 0), 0);
+        assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+        assert!((pt_out_pts() - 3.98).abs() < 1e-6);
+        assert_eq!(pt_step(), STEP_EOF);
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+    }
+
+    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    #[test]
+    fn software_restarts_after_hidden_playback_and_drains_delayed_frames() {
+        open_software_mkv(&["color=black:s=64x48:r=10", "-frames:v", "6", "-c:v", "libx264", "-bf", "2"]);
+        // No hidden packets: recovery must wait for the next keyframe and
+        // discard queued decoder state without permanently signalling EOF.
+        pt_set_hidden(1);
+        pt_set_hidden(0);
+        for i in 0..6 {
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            assert!((pt_out_pts() - i as f64 / 10.0).abs() < 0.001);
+            assert_eq!((pt_out_w(), pt_out_h()), (64, 48));
+            let mut direct = vec![0xff; pt_out_len()];
+            STATE.with(|cell| cell.borrow().out_buf.copy_to(&mut direct));
+            let bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+            assert_eq!(direct, bytes);
+            assert_eq!(bytes.len(), 64 * 48 * 3 / 2);
+            assert!(bytes[..64 * 48].iter().all(|&b| b == 16));
+            assert!(bytes[64 * 48..].iter().all(|&b| b == 128));
+        }
+        assert_eq!(pt_step(), STEP_EOF);
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
     }
 
     #[test]
