@@ -101,7 +101,9 @@ Async iterator over all segments until EOF.
 
 #### `const pts = await player.seek(timeSec[, options])`
 
-Seek to `timeSec` (seconds) and return the landed presentation timestamp.
+By default, `seek` returns the time of the keyframe where playback restarts. For a precise seek in software mode, use `await player.seek(timeSec, { snapKeyframe: false })`. This returns the requested time in seconds. Read `pts` on the next video segment for the actual picture time.
+
+When you build the engine from source, a short backward seek can reuse a picture from the previous seek. This speeds up the preview. When playback resumes, the decoder still needs to rebuild its references before it can deliver the next picture.
 
 #### `player.selectSubtitle(streamIndex[, currentTimeSec])`
 

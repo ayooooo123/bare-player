@@ -14,6 +14,7 @@ mod decode_order;
 mod dovi_rpu;
 mod ffi;
 mod flac_fmp4;
+mod scrub;
 mod abi;
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
 mod napi;
@@ -3747,6 +3748,7 @@ struct WebSession {
     mse_min_dts: i64,
     mse_started: bool,
     seek_target: Option<f64>,
+    scrub: scrub::Cache,
     audio_seek_target: Option<f64>,
     preseek_mlp_gop: Vec<Packet>,
     demux_eof: bool,
@@ -4036,6 +4038,7 @@ impl WebSession {
     }
 
     fn rebuild_decoders(&mut self) {
+        self.scrub = scrub::Cache::default();
         self.reset_stream_playback_state();
         self.rebuild_video_decoder();
         self.rebuild_audio_decoder();
@@ -4337,6 +4340,7 @@ impl WebSession {
             return;
         }
         self.video_hidden = hidden;
+        self.scrub = scrub::Cache::default();
         // AVI picture times need uninterrupted decode, even when there is nothing to draw.
         if self.container == "avi" {
             return;
@@ -4600,14 +4604,22 @@ impl WebSession {
 
     fn convert_and_push_video(&mut self, frame: DecodedFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
         if let Some(target) = self.seek_target {
-            if pts + 0.025 < target {
+            if scrub::before(pts, target) {
+                if let Some(vm) = self.video_meta {
+                    self.scrub.remember(frame, pts, w, h, fmt, vm.time_base);
+                }
                 return;
             }
             self.seek_target = None;
-        }
-        if self.video_hidden || (self.client_clock > 0.25 && pts + 0.085 < self.client_clock) {
+        } else if self.client_clock > 0.25 && pts + 0.085 < self.client_clock {
             return;
         }
+        if !self.video_hidden && !self.scrub.already_shown(pts) {
+            self.push_video(frame, pts, w, h, fmt);
+        }
+    }
+
+    fn push_video(&mut self, frame: DecodedFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
         let wu = w as usize;
         let hu = h as usize;
         let cwu = (wu + 1) / 2;
@@ -4856,6 +4868,15 @@ impl WebSession {
             return;
         }
 
+        if let Some(target) = self.scrub.pending.take()
+            && let Some(p) = self.scrub.begin(&pkt, target)
+        {
+            // Replay the restart packet only when playback resumes.
+            self.peek_packets.push_front(pkt);
+            self.push_video(p.frame, p.pts, p.w, p.h, p.fmt);
+            return;
+        }
+
         let mut pkt_pts_secs = pkt
             .pts
             .or(pkt.dts)
@@ -4871,13 +4892,18 @@ impl WebSession {
             self.video_seeded = false;
             self.rebuild_video_decoder();
         } else if let Some(est) = pkt_pts_secs {
-            // AVI picture times rely on uninterrupted decode; dropping a GOP labels later pictures with earlier times.
-            if self.container != "avi" && !self.replaying_hidden_gop && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe {
+            // During preroll the clock already points at the target. The gap
+            // measures the GOP length, not starvation. AVI needs continuous decode.
+            if self.seek_target.is_none() && self.container != "avi" && !self.replaying_hidden_gop
+                && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe
+            {
                 self.drop_until_keyframe = true;
                 return;
             }
-            let drop_b = (self.client_clock > 0.25 && est + 0.090 < self.client_clock)
-                || self.seek_target.is_some_and(|t| est + 0.040 < t);
+            let drop_b = match self.seek_target {
+                Some(target) => pkt.pts.is_some() && est + 0.040 < target,
+                None => self.client_clock > 0.25 && est + 0.090 < self.client_clock,
+            };
             if drop_b
                 && !pkt.flags.keyframe
                 && ((vm.codec_kind == VideoCodecKind::H264
@@ -4885,6 +4911,9 @@ impl WebSession {
                     || (vm.codec_kind == VideoCodecKind::Hevc
                         && is_droppable_hevc_nonref(&pkt.data, vm.h264_framing)))
             {
+                if self.seek_target.is_some() {
+                    self.scrub.skipped(est);
+                }
                 return;
             }
         }
@@ -5220,6 +5249,13 @@ impl WebSession {
             }
             for (vf, pts, w, h, fmt) in tail_frames {
                 self.convert_and_push_video(vf, pts, w, h, fmt);
+            }
+            // A target inside the very last picture has no later PTS.
+            if let (Some(target), Some(vm)) = (self.seek_target, vm)
+                && let Some(p) = self.scrub.at_end(target, vm.frame_dur)
+            {
+                self.seek_target = None;
+                self.push_video(p.frame, p.pts, p.w, p.h, p.fmt);
             }
         }
     }
