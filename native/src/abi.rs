@@ -824,6 +824,10 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
             standby.set_active_streams(&active);
         }
         sess.rebuild_decoders();
+        #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+        if sess.video_mode == VideoOutputMode::Software && sess.video_idx.is_some() && sess.video_dec.is_none() {
+            return set_json_error(&mut st, "Cannot open the selected software video decoder");
+        }
         #[cfg(not(feature = "full"))]
         {
             let sw_video_missing = sess.video_mode == VideoOutputMode::Software
@@ -2195,6 +2199,45 @@ mod tests {
             head.resize(64 * 1024, 0);
         }
         (head, seg_data_off)
+    }
+
+    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    #[test]
+    fn software_restarts_after_hidden_playback_and_drains_delayed_frames() {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x48:r=10",
+                "-frames:v", "6", "-c:v", "libx264", "-bf", "2", "-f", "matroska", "-"])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let clip = out.stdout;
+        let size = clip.len() as u64;
+        ffi::test_host::install(size, move |offset, dst| {
+            let src = clip.get(offset as usize..).unwrap_or_default();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as isize
+        });
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(size);
+        assert_eq!(unsafe { pt_open(b"mkv".as_ptr(), 3) }, 0);
+        assert_eq!(pt_configure(0, -1, -1, MODE_SOFTWARE), 0);
+        // No hidden packets: recovery must wait for the next keyframe and
+        // discard queued decoder state without permanently signalling EOF.
+        pt_set_hidden(1);
+        pt_set_hidden(0);
+        for i in 0..6 {
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            assert!((pt_out_pts() - i as f64 / 10.0).abs() < 0.001);
+            assert_eq!((pt_out_w(), pt_out_h()), (64, 48));
+            let bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+            assert_eq!(bytes.len(), 64 * 48 * 3 / 2);
+            assert!(bytes[..64 * 48].iter().all(|&b| b == 16));
+            assert!(bytes[64 * 48..].iter().all(|&b| b == 128));
+        }
+        assert_eq!(pt_step(), STEP_EOF);
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
     }
 
     #[test]

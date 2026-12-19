@@ -145,6 +145,8 @@ To rebuild a prebuild from `native/` (pure-Rust crates pinned in `native/Cargo.t
 ./native/build.sh <android-arm64|darwin-arm64|ios-arm64|linux-x64|win32-x64>
 ```
 
+For CPU decoding on Linux x64, run `FFMPEG_DIR=/path/to/prefix ./native/build.sh linux-x64 ffmpeg` with FFmpeg headers and shared libraries for H.264, HEVC and AV1 (libdav1d). Make those libraries available to the loader at runtime. Pass `backend: 'native'`, `tier: 'full'` and `nativePath` set to the absolute path of `native/target/x86_64-unknown-linux-gnu/release/bare-player-ffmpeg.bare`. Select `mode: 'software'` when you configure the player. The published prebuilds and WASM tiers do not require FFmpeg.
+
 | Package                              |  Packed | Unpacked | Contents                                            |
 | ------------------------------------ | ------: | -------: | --------------------------------------------------- |
 | `bare-player`                        |  1.1 MB |   2.4 MB | JS API, sources, types, `lite` WASM fallback        |

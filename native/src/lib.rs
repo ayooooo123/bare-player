@@ -189,7 +189,13 @@ fn build_core_context() -> RuntimeContext {
 static CORE_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(build_core_context);
 
 #[cfg(feature = "full")]
-static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
+static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(|| {
+    let mut ctx = RuntimeContext::new();
+    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    player::ffmpeg::register(&mut ctx);
+    codecs::register_all(&mut ctx);
+    ctx
+});
 
 pub(crate) fn open_decoder(params: &CodecParameters) -> Option<Box<dyn Decoder>> {
     if let Ok(dec) = CORE_REGISTRY.codecs.first_decoder(params) {
@@ -851,15 +857,7 @@ fn sample_f32_fallback(format: SampleFormat, data: &[Vec<u8>], channels: usize, 
     }
 }
 
-// SIMD128 10-bit YUV420P10LE -> 8-bit YUV420P narrowing kernel with 4x4 Bayer ordered dithering.
 fn pack_plane_10_to_8(plane: &oxideav_core::VideoPlane, cols: usize, rows: usize, dst: &mut Vec<u8>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    const BAYER_4X4: [[u16; 4]; 4] = [
-        [0, 2, 1, 3],
-        [3, 1, 2, 0],
-        [1, 3, 0, 2],
-        [2, 0, 3, 1],
-    ];
     let row_bytes = cols * 2;
     let base = dst.len();
     dst.resize(base + cols * rows, 0);
@@ -871,17 +869,7 @@ fn pack_plane_10_to_8(plane: &oxideav_core::VideoPlane, cols: usize, rows: usize
         }
         let src_row = &plane.data[s..s + row_bytes];
         let dst_row = &mut out[r * cols..(r + 1) * cols];
-        #[cfg(target_arch = "wasm32")]
-        {
-            ffi::pack_u16_to_u8(src_row, dst_row, r);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let d4 = BAYER_4X4[r & 3];
-            for (c, (d, px)) in dst_row.iter_mut().zip(src_row.chunks_exact(2)).enumerate() {
-                *d = ((u16::from_le_bytes([px[0], px[1]]) + d4[c & 3]) >> 2).min(255) as u8;
-            }
-        }
+        ffi::pack_u16_to_u8(src_row, dst_row, r);
     }
 }
 
@@ -4352,9 +4340,9 @@ impl WebSession {
             return;
         }
         if self.video_mode == VideoOutputMode::Software {
-            if let Some(dec) = self.video_dec.as_mut() {
-                let _ = dec.flush();
-            }
+            // A flush starts EOF drain. A replay needs a fresh decoder with
+            // the container parameter sets, not frames from before hiding.
+            self.rebuild_video_decoder();
             self.drop_until_keyframe = false;
             self.video_seeded = false;
             self.replaying_hidden_gop = true;
@@ -4795,9 +4783,7 @@ impl WebSession {
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
-            if let Some(dec) = self.video_dec.as_mut() {
-                let _ = dec.flush();
-            }
+            self.rebuild_video_decoder();
         } else if let Some(est) = pkt_pts_secs {
             // AVI picture times rely on uninterrupted decode; dropping a GOP labels later pictures with earlier times.
             if self.container != "avi" && !self.replaying_hidden_gop && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe {
@@ -5149,12 +5135,17 @@ impl WebSession {
             if let (Some(dec), Some(vm)) = (self.video_dec.as_mut(), vm) {
                 let _ = dec.flush();
                 loop {
-                    let Ok(Frame::Video(vf)) = dec.receive_frame() else {
-                        break;
+                    let vf = match dec.receive_frame() {
+                        Ok(Frame::Video(vf)) => vf,
+                        Ok(Frame::StreamParams(_)) => continue,
+                        _ => break,
                     };
                     let (w, h) = dec.output_video_dimensions().unwrap_or((vm.width, vm.height));
                     let fmt = dec.output_pixel_format().unwrap_or(vm.pixel_format);
-                    let pts = self.video_next_pts;
+                    let pts = vf.pts
+                        .filter(|_| self.container != "avi" && vm.time_base.is_valid())
+                        .map(|t| vm.time_base.seconds_of(t).max(0.0))
+                        .unwrap_or(self.video_next_pts);
                     self.video_next_pts = pts + vm.frame_dur;
                     tail_frames.push((vf, pts, w, h, fmt));
                 }
@@ -5184,6 +5175,26 @@ mod tests {
         p.color_signal.matrix = matrix;
         p.color_signal.range = range;
         p
+    }
+
+    #[test]
+    fn ten_bit_rows_preserve_dither_phase_at_block_edges_and_ignore_stride_padding() {
+        for cols in [1, 15, 16, 17, 33, 1025] {
+            let mut data = Vec::new();
+            let mut expected = vec![42];
+            for offsets in [[0, 2, 1, 3], [3, 1, 2, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+                for x in 0..cols {
+                    let px = (x & 1023) as u16;
+                    data.extend_from_slice(&px.to_le_bytes());
+                    expected.push(((px + offsets[x % 4]) / 4).min(255) as u8);
+                }
+                data.extend_from_slice(&[0xff; 6]);
+            }
+            let plane = oxideav_core::VideoPlane { stride: 2 * cols + 6, data };
+            let mut actual = vec![42];
+            pack_plane_10_to_8(&plane, cols, 4, &mut actual);
+            assert_eq!(actual, expected, "width {cols}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 #   ./native/build.sh darwin-arm64
 #   ./native/build.sh ios-arm64
 #   ./native/build.sh linux-x64
+#   FFMPEG_DIR=/path/to/prefix ./native/build.sh linux-x64 ffmpeg
 #   ./native/build.sh android-arm64
 #   ./native/build.sh win32-x64
 set -euo pipefail
@@ -16,20 +17,33 @@ TARGET_KEY="${1:-}"
 TIER="${2:-lite}"
 
 if [ -z "$TARGET_KEY" ]; then
-  echo "Usage: $0 <darwin-arm64|ios-arm64|linux-x64|android-arm64|win32-x64> [lite|full]" >&2
+  echo "Usage: $0 <darwin-arm64|ios-arm64|linux-x64|android-arm64|win32-x64> [lite|full|ffmpeg]" >&2
   exit 1
 fi
 
 PROFILE="release-lite"
 FEATURES_ARGS="--no-default-features --features lite"
 OUT_NAME="bare-player.bare"
-if [ "$TIER" = "full" ]; then
-  PROFILE="release"
-  FEATURES_ARGS="--no-default-features --features full"
-  OUT_NAME="bare-player-full.bare"
-fi
+case "$TIER" in
+  lite) ;;
+  full)
+    PROFILE="release"
+    FEATURES_ARGS="--no-default-features --features full"
+    OUT_NAME="bare-player-full.bare"
+    ;;
+  ffmpeg)
+    if [ "$TARGET_KEY" != linux-x64 ]; then
+      echo "The custom ffmpeg build requires linux-x64" >&2
+      exit 1
+    fi
+    PROFILE="release"
+    FEATURES_ARGS="--locked --no-default-features --features ffmpeg"
+    OUT_NAME="bare-player-ffmpeg.bare"
+    ;;
+  *) echo "Unsupported tier: $TIER" >&2; exit 1 ;;
+esac
 
-if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
+if [ "$TIER" != ffmpeg ] && [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
   SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
   if [ ! -f "$SYSROOT/lib/rustlib/src/rust/library/Cargo.lock" ] && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
     export RUSTUP_TOOLCHAIN=nightly
@@ -47,7 +61,15 @@ COMMON_FLAGS="-Z unstable-options -C panic=immediate-abort -C force-unwind-table
 BUILD_STD_ARGS="-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size"
 
 cd "$NATIVE"
-export RUSTC_BOOTSTRAP=1
+if [ "$TIER" = ffmpeg ]; then
+  # The host provides shared libraries. Do not rebuild std or replace a prebuild.
+  COMMON_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(rustc --print sysroot)=/rust"
+  # Optimize the native conversion loop for speed. Dependency overrides stay in force.
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+  BUILD_STD_ARGS=""
+else
+  export RUSTC_BOOTSTRAP=1
+fi
 
 case "$TARGET_KEY" in
   darwin-arm64)
@@ -77,10 +99,11 @@ case "$TARGET_KEY" in
     ;;
   linux-x64)
     TRIPLE="x86_64-unknown-linux-gnu"
-    ARTIFACT="target/$TRIPLE/$PROFILE/libbare_player_native.so"
+    ARTIFACT="${CARGO_TARGET_DIR:-target}/$TRIPLE/$PROFILE/libbare_player_native.so"
     export RUSTFLAGS="$COMMON_FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--version-script=$NATIVE/exports.map -C link-arg=-Wl,--allow-shlib-undefined"
     cargo build --profile "$PROFILE" --target "$TRIPLE" $FEATURES_ARGS $BUILD_STD_ARGS
     OUT_DIR="$ROOT/npm/linux-x64/prebuilds/linux-x64"
+    if [ "$TIER" = ffmpeg ]; then OUT_DIR="$(dirname "$ARTIFACT")"; fi
     mkdir -p "$OUT_DIR"
     cp "$ARTIFACT" "$OUT_DIR/$OUT_NAME"
     strip --strip-all "$OUT_DIR/$OUT_NAME"
