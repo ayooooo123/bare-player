@@ -68,7 +68,7 @@ pub extern "C" fn pt_step_slot_ptr() -> *const u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_out_ptr() -> *const u8 {
-    STATE.with(|c| c.borrow().out_buf.as_ptr())
+    STATE.with(|c| c.borrow_mut().out_buf.contiguous_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -1967,7 +1967,7 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
         }
         Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
             sess.controller.on_video_frame(pts);
-            st.out_buf = OutBytes::Owned(data);
+            st.out_buf = data;
             st.out_pts = pts;
             st.out_w = w;
             st.out_h = h;
@@ -2085,7 +2085,7 @@ pub extern "C" fn pt_step_fast(
             dur: st.out_dur,
             max_evict_cap,
             reserved_f64: 0.0,
-            ptr: st.out_buf.as_ptr() as usize as u32,
+            ptr: st.out_buf.slot_ptr() as usize as u32,
             len: st.out_buf.len() as u32,
             w: st.out_w,
             h: st.out_h,
@@ -2229,7 +2229,10 @@ mod tests {
             assert_eq!(pt_step(), STEP_VIDEO_YUV420);
             assert!((pt_out_pts() - i as f64 / 10.0).abs() < 0.001);
             assert_eq!((pt_out_w(), pt_out_h()), (64, 48));
+            let mut direct = vec![0xff; pt_out_len()];
+            STATE.with(|cell| cell.borrow().out_buf.copy_to(&mut direct));
             let bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+            assert_eq!(direct, bytes);
             assert_eq!(bytes.len(), 64 * 48 * 3 / 2);
             assert!(bytes[..64 * 48].iter().all(|&b| b == 16));
             assert!(bytes[64 * 48..].iter().all(|&b| b == 128));

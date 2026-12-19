@@ -25,7 +25,7 @@ use std::sync::{Arc, LazyLock};
 
 use oxideav_core::{
     ChannelLayout, ChannelPosition, CodecId, CodecInfo, CodecParameters, CodecTag, ColorPrimaries,
-    ColorRange, ColorSignal, Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients,
+    ColorRange, ColorSignal, DecodedFrame, Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients,
     MediaType, Packet, PixelFormat, ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo,
     SubtitleCue, TimeBase, TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
 };
@@ -3372,17 +3372,24 @@ enum OutItem {
     MseAudioSegment { data: Vec<u8>, start: f64, end: f64, rate: u32, frames: u32 },
     #[cfg_attr(not(feature = "full"), allow(dead_code))]
     VideoRgba { data: Vec<u8>, pts: f64, w: u32, h: u32 },
-    VideoYuv420 { data: Vec<u8>, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
+    VideoYuv420 { data: OutBytes, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
     VideoPacket { data: Arc<Vec<u8>>, pts: f64, dur: f64, keyframe: bool },
     AudioPlanarF32 { data: Vec<u8>, pts: f64, rate: u32, frames: u32 },
     SubText { text: Vec<u8>, start: f64, end: f64 },
     SubBitmap { rgba: Vec<u8>, start: f64, end: f64, x: i32, y: i32, w: u32, h: u32, cw: u32, ch: u32 },
 }
 
-/// Output bytes exposed to JS without copying shared `Arc<Vec<u8>>` WebCodecs packets.
+/// A native decoder can keep padded planes until JS supplies the final destination.
 enum OutBytes {
     Owned(Vec<u8>),
     Shared(Arc<Vec<u8>>),
+    #[cfg(feature = "ffmpeg")]
+    Planar {
+        picture: Box<dyn oxideav_core::VideoPicture>,
+        width: usize,
+        height: usize,
+        ten_bit: bool,
+    },
 }
 
 impl Default for OutBytes {
@@ -3392,10 +3399,48 @@ impl Default for OutBytes {
 }
 
 impl OutBytes {
-    fn as_ptr(&self) -> *const u8 {
+    fn slot_ptr(&self) -> *const u8 {
         match self {
             Self::Owned(v) => v.as_ptr(),
             Self::Shared(a) => a.as_ptr(),
+            // Only WASM consumes the slot's u32 offset. Native JS calls copyOut.
+            #[cfg(feature = "ffmpeg")]
+            Self::Planar { .. } => std::ptr::null(),
+        }
+    }
+
+    fn contiguous_ptr(&mut self) -> *const u8 {
+        #[cfg(feature = "ffmpeg")]
+        if matches!(self, Self::Planar { .. }) {
+            let mut packed = vec![0; self.len()];
+            self.copy_to(&mut packed);
+            *self = Self::Owned(packed);
+        }
+        self.slot_ptr()
+    }
+
+    #[cfg(any(feature = "ffmpeg", all(not(test), not(target_arch = "wasm32"))))]
+    fn copy_to(&self, dst: &mut [u8]) {
+        match self {
+            Self::Owned(bytes) => dst.copy_from_slice(bytes),
+            Self::Shared(bytes) => dst.copy_from_slice(bytes),
+            #[cfg(feature = "ffmpeg")]
+            Self::Planar { picture, width, height, ten_bit } => {
+                let mut offset = 0;
+                for i in 0..3 {
+                    let (cols, rows) = if i == 0 { (*width, *height) } else { (width.div_ceil(2), height.div_ceil(2)) };
+                    for y in 0..rows {
+                        let row = picture.row(i, y).expect("missing visible YUV row");
+                        let out = &mut dst[offset..offset + cols];
+                        if *ten_bit {
+                            ffi::pack_u16_to_u8(row, out, y);
+                        } else {
+                            out.copy_from_slice(row);
+                        }
+                        offset += cols;
+                    }
+                }
+            }
         }
     }
 
@@ -3403,6 +3448,8 @@ impl OutBytes {
         match self {
             Self::Owned(v) => v.len(),
             Self::Shared(a) => a.len(),
+            #[cfg(feature = "ffmpeg")]
+            Self::Planar { width, height, .. } => width * height + 2 * width.div_ceil(2) * height.div_ceil(2),
         }
     }
 
@@ -3410,6 +3457,8 @@ impl OutBytes {
         match self {
             Self::Owned(v) => Some(v),
             Self::Shared(a) => Arc::try_unwrap(a).ok(),
+            #[cfg(feature = "ffmpeg")]
+            Self::Planar { .. } => None,
         }
     }
 }
@@ -3618,6 +3667,24 @@ pub(crate) fn extract_mkv_seek_cues(
     });
     cues.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 1e-6 && a.cluster_off == b.cluster_off);
     cues
+}
+
+/// Capture the format at receive time: a later picture can change it, even during drain.
+fn receive_video(dec: &mut dyn Decoder, vm: &ActiveVideoMeta)
+    -> Option<(DecodedFrame, Option<i64>, u32, u32, PixelFormat)>
+{
+    loop {
+        let frame = dec.receive_decoded().ok()?;
+        let ticks = match &frame {
+            DecodedFrame::Owned(Frame::Video(vf)) => vf.pts,
+            DecodedFrame::Picture(picture) => picture.pts(),
+            _ => continue,
+        };
+        let (w, h) = dec.output_video_dimensions().unwrap_or((vm.width, vm.height));
+        if w != 0 && h != 0 && w <= 8192 && h <= 8192 {
+            return Some((frame, ticks, w, h, dec.output_pixel_format().unwrap_or(vm.pixel_format)));
+        }
+    }
 }
 
 struct WebSession {
@@ -4531,7 +4598,7 @@ impl WebSession {
         }
     }
 
-    fn convert_and_push_video(&mut self, vf: &VideoFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
+    fn convert_and_push_video(&mut self, frame: DecodedFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
         if let Some(target) = self.seek_target {
             if pts + 0.025 < target {
                 return;
@@ -4555,16 +4622,35 @@ impl WebSession {
             fmt,
             PixelFormat::YuvJ420P | PixelFormat::YuvJ422P | PixelFormat::YuvJ444P
         );
-        let frame_color = if vf.color_signal().is_some() || (is_yuvj && !cached_color.full_range) {
+        let color = match &frame {
+            DecodedFrame::Owned(Frame::Video(vf)) => vf.color_signal(),
+            _ => None,
+        };
+        let frame_color = if color.is_some() || (is_yuvj && !cached_color.full_range) {
             self.video_idx
                 .and_then(|vi| self.stream_info(vi))
-                .map(|s| resolve_video_color(&s.params, None, vf.color_signal(), Some(fmt)))
+                .map(|s| resolve_video_color(&s.params, None, color, Some(fmt)))
                 .unwrap_or(cached_color)
         } else {
             cached_color
         };
         let matrix_id = frame_color.matrix_id;
         let full_range = frame_color.full_range;
+        let vf = match frame {
+            DecodedFrame::Owned(Frame::Video(vf)) => vf,
+            #[cfg(feature = "ffmpeg")]
+            DecodedFrame::Picture(picture)
+                if matches!(fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P | PixelFormat::Yuv420P10Le) =>
+            {
+                let data = OutBytes::Planar {
+                    picture, width: wu, height: hu, ten_bit: fmt == PixelFormat::Yuv420P10Le,
+                };
+                self.out_queue.push_back(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range });
+                return;
+            }
+            DecodedFrame::Picture(picture) => picture.to_video_frame(),
+            _ => unreachable!("receive_video returns only video"),
+        };
 
         if matches!(fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P) && vf.planes.len() >= 3 {
             let mut packed = self.take_pooled_buf(total_yuv);
@@ -4574,7 +4660,7 @@ impl WebSession {
                 && packed.len() == total_yuv
             {
                 self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                    data: OutBytes::Owned(packed),
                     pts,
                     w,
                     h,
@@ -4591,7 +4677,7 @@ impl WebSession {
             pack_plane_10_to_8(&vf.planes[2], cwu, chu, &mut packed);
             if packed.len() == total_yuv {
                 self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                    data: OutBytes::Owned(packed),
                     pts,
                     w,
                     h,
@@ -4609,7 +4695,7 @@ impl WebSession {
                 && packed.len() == total_yuv
             {
                 self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                    data: OutBytes::Owned(packed),
                     pts,
                     w,
                     h,
@@ -4627,7 +4713,7 @@ impl WebSession {
                 && packed.len() == total_yuv
             {
                 self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                    data: OutBytes::Owned(packed),
                     pts,
                     w,
                     h,
@@ -4643,7 +4729,7 @@ impl WebSession {
         {
             let info = FrameInfo::new(fmt, w, h);
             let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
-            let converted = oxideav_pixfmt::convert(vf, info, PixelFormat::Rgba, &opts);
+            let converted = oxideav_pixfmt::convert(&vf, info, PixelFormat::Rgba, &opts);
             if let Ok(rgba_frame) = converted
                 && let Some(plane) = rgba_frame.planes.first()
             {
@@ -4810,20 +4896,9 @@ impl WebSession {
             if dec.send_packet(&pkt).is_err() {
                 return;
             }
-            loop {
-                let vf = match dec.receive_frame() {
-                    Ok(Frame::Video(vf)) => vf,
-                    Ok(_) => continue,
-                    _ => break,
-                };
-                let (w, h) = dec.output_video_dimensions().unwrap_or((vm.width, vm.height));
-                let fmt = dec.output_pixel_format().unwrap_or(vm.pixel_format);
-                if w == 0 || h == 0 || w > 8192 || h > 8192 {
-                    continue;
-                }
+            while let Some((vf, ticks, w, h, fmt)) = receive_video(&mut **dec, &vm) {
                 let seed_pkt = pkt_pts_secs.take();
-                let vf_pts = vf
-                    .pts
+                let vf_pts = ticks
                     .filter(|_| tb.is_valid())
                     .map(|t| tb.seconds_of(t).max(0.0));
                 if !self.video_seeded {
@@ -4850,10 +4925,10 @@ impl WebSession {
             }
         }
         if let Some((vf, pts, w, h, fmt)) = first_frame {
-            self.convert_and_push_video(&vf, pts, w, h, fmt);
+            self.convert_and_push_video(vf, pts, w, h, fmt);
         }
         for (vf, pts, w, h, fmt) in extra_frames {
-            self.convert_and_push_video(&vf, pts, w, h, fmt);
+            self.convert_and_push_video(vf, pts, w, h, fmt);
         }
     }
 
@@ -5134,15 +5209,8 @@ impl WebSession {
             let mut tail_frames = Vec::new();
             if let (Some(dec), Some(vm)) = (self.video_dec.as_mut(), vm) {
                 let _ = dec.flush();
-                loop {
-                    let vf = match dec.receive_frame() {
-                        Ok(Frame::Video(vf)) => vf,
-                        Ok(Frame::StreamParams(_)) => continue,
-                        _ => break,
-                    };
-                    let (w, h) = dec.output_video_dimensions().unwrap_or((vm.width, vm.height));
-                    let fmt = dec.output_pixel_format().unwrap_or(vm.pixel_format);
-                    let pts = vf.pts
+                while let Some((vf, ticks, w, h, fmt)) = receive_video(&mut **dec, &vm) {
+                    let pts = ticks
                         .filter(|_| self.container != "avi" && vm.time_base.is_valid())
                         .map(|t| vm.time_base.seconds_of(t).max(0.0))
                         .unwrap_or(self.video_next_pts);
@@ -5151,7 +5219,7 @@ impl WebSession {
                 }
             }
             for (vf, pts, w, h, fmt) in tail_frames {
-                self.convert_and_push_video(&vf, pts, w, h, fmt);
+                self.convert_and_push_video(vf, pts, w, h, fmt);
             }
         }
     }
