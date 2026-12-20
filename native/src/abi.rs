@@ -1917,7 +1917,10 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
     };
     controller::CACHE.with(|c| c.borrow_mut().clear_miss());
     if sess.scrub.live.take().is_some() {
-        sess.scrub.continuous = false;
+        sess.scrub.advance(match sess.out_queue.front() {
+            Some(OutItem::VideoYuv420 { pts, .. }) => Some(*pts),
+            _ => None,
+        });
     }
     if let Some(buf) = prev_out.into_owned_if_unique() {
         sess.recycle_buf(buf);
@@ -2340,11 +2343,33 @@ mod tests {
             if i == 1 {
                 assert_eq!(pt_out_ptr(), retained);
             }
+            if i <= 1 {
+                // Both the backward preview and the queued return can repeat.
+                assert_eq!(pt_seek_ex(*pts, 0, 0), 0);
+                STATE.with(|cell| assert!(cell.borrow().session.as_ref().unwrap().video_seeded));
+                assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+                assert_eq!(pt_out_pts(), *pts);
+            }
             let mut bytes = vec![0; pt_out_len()];
             STATE.with(|cell| cell.borrow().out_buf.copy_to(&mut bytes));
             assert_eq!(&bytes, expected);
         }
         assert_eq!(pt_step(), STEP_EOF);
+
+        // Seek forward from the same restart packet after draining. Old
+        // preroll must not force a second or third trip through the GOP.
+        for pass in 0..3 {
+            assert_eq!(pt_seek_ex(2.925, 0, 0), 0);
+            if pass > 0 {
+                STATE.with(|cell| assert!(cell.borrow().session.as_ref().unwrap().video_seeded));
+            }
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            assert_eq!(pt_out_pts(), truth[3].0);
+            let bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+            assert_eq!(bytes, truth[3].1);
+        }
+        assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+        assert_eq!(pt_out_pts(), truth[4].0);
         pt_close();
         pt_cache_clear_all();
         ffi::test_host::clear();

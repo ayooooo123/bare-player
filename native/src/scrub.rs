@@ -47,6 +47,7 @@ pub(super) struct Cache {
     previous: Option<f64>,
     skipped: Option<f64>,
     preview: Option<f64>,
+    resume_at: Option<f64>,
     pub continuous: bool,
     pub live: Option<Landing>,
 }
@@ -66,23 +67,28 @@ impl Cache {
         self.previous = None;
         self.skipped = None;
         self.preview = None;
+        self.resume_at = None;
         let backward = target < self.target;
         self.target = target;
-        if !backward {
-            return None;
+        if backward {
+            let mut hit = None;
+            while self.pictures.back().is_some_and(|p| !before(p.pts, target)) {
+                hit = self.pop_last();
+            }
+            // A disposable B picture may have been skipped between cached frames.
+            if let Some(picture) = hit
+                && (!before(target, picture.pts) || picture.after.is_some_and(|p| before(p, target)))
+            {
+                self.continuous = false;
+                self.preview = Some(picture.pts);
+                return Some(picture);
+            }
         }
-        let mut hit = None;
-        while self.pictures.back().is_some_and(|p| !before(p.pts, target)) {
-            hit = self.pop_last();
-        }
-        let picture = hit?;
-        // A disposable B picture may have been skipped between cached frames.
-        if before(target, picture.pts) && !picture.after.is_some_and(|p| before(p, target)) {
-            return None;
-        }
-        self.continuous = false;
-        self.preview = Some(picture.pts);
-        Some(picture)
+        // A real restart produces a new ordered prefix. Comparing it to
+        // the old tail would make a same-keyframe seek look out of order.
+        self.pictures.clear();
+        self.bytes = 0;
+        None
     }
 
     /// A repeat needs only the ABI's last output. Stepping back one
@@ -102,9 +108,19 @@ impl Cache {
         {
             return None;
         }
-        self.continuous = false;
+        self.resume_at = Some(current);
         self.target = target;
         self.pop_last().map(Replay::Previous)
+    }
+
+    /// After a backward step, only the original picture queued immediately
+    /// behind it can be another exact landing. Ordinary playback ends reuse.
+    pub fn advance(&mut self, next: Option<f64>) {
+        if let Some(pts) = self.resume_at.take().filter(|p| Some(*p) == next) {
+            self.target = pts;
+        } else {
+            self.continuous = false;
+        }
     }
 
     /// Keep at least the nominal preview window before the target. Luma
