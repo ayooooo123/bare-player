@@ -190,13 +190,7 @@ fn build_core_context() -> RuntimeContext {
 static CORE_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(build_core_context);
 
 #[cfg(feature = "full")]
-static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(|| {
-    let mut ctx = RuntimeContext::new();
-    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
-    player::ffmpeg::register(&mut ctx);
-    codecs::register_all(&mut ctx);
-    ctx
-});
+static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
 
 pub(crate) fn open_decoder(params: &CodecParameters) -> Option<Box<dyn Decoder>> {
     if let Ok(dec) = CORE_REGISTRY.codecs.first_decoder(params) {
@@ -3380,13 +3374,14 @@ enum OutItem {
     SubBitmap { rgba: Vec<u8>, start: f64, end: f64, x: i32, y: i32, w: u32, h: u32, cw: u32, ch: u32 },
 }
 
-/// A native decoder can keep padded planes until JS supplies the final destination.
+/// Retain decoded planes until JS supplies the final destination. WASM
+/// always exposes a contiguous byte offset in the step slot.
 enum OutBytes {
     Owned(Vec<u8>),
     Shared(Arc<Vec<u8>>),
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
     Planar {
-        picture: Box<dyn oxideav_core::VideoPicture>,
+        planes: Vec<oxideav_core::VideoPlane>,
         width: usize,
         height: usize,
         ten_bit: bool,
@@ -3400,18 +3395,29 @@ impl Default for OutBytes {
 }
 
 impl OutBytes {
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+    fn visible_420(planes: &[oxideav_core::VideoPlane], width: usize, height: usize, ten_bit: bool) -> bool {
+        planes.len() >= 3 && planes[..3].iter().enumerate().all(|(i, p)| {
+            let (cols, rows) = if i == 0 { (width, height) } else { (width.div_ceil(2), height.div_ceil(2)) };
+            let bytes = cols << usize::from(ten_bit);
+            // A padded plane need not include padding after its last row.
+            p.stride >= bytes && (rows - 1).checked_mul(p.stride)
+                .and_then(|start| start.checked_add(bytes)).is_some_and(|end| end <= p.data.len())
+        })
+    }
+
     fn slot_ptr(&self) -> *const u8 {
         match self {
             Self::Owned(v) => v.as_ptr(),
             Self::Shared(a) => a.as_ptr(),
             // Only WASM consumes the slot's u32 offset. Native JS calls copyOut.
-            #[cfg(feature = "ffmpeg")]
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             Self::Planar { .. } => std::ptr::null(),
         }
     }
 
     fn contiguous_ptr(&mut self) -> *const u8 {
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
         if matches!(self, Self::Planar { .. }) {
             let mut packed = vec![0; self.len()];
             self.copy_to(&mut packed);
@@ -3420,25 +3426,31 @@ impl OutBytes {
         self.slot_ptr()
     }
 
-    #[cfg(any(feature = "ffmpeg", all(not(test), not(target_arch = "wasm32"))))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "full", not(test))))]
     fn copy_to(&self, dst: &mut [u8]) {
         match self {
             Self::Owned(bytes) => dst.copy_from_slice(bytes),
             Self::Shared(bytes) => dst.copy_from_slice(bytes),
-            #[cfg(feature = "ffmpeg")]
-            Self::Planar { picture, width, height, ten_bit } => {
-                let mut offset = 0;
-                for i in 0..3 {
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+            Self::Planar { planes, width, height, ten_bit } => {
+                let mut rest = dst;
+                for (i, plane) in planes[..3].iter().enumerate() {
                     let (cols, rows) = if i == 0 { (*width, *height) } else { (width.div_ceil(2), height.div_ceil(2)) };
-                    for y in 0..rows {
-                        let row = picture.row(i, y).expect("missing visible YUV row");
-                        let out = &mut dst[offset..offset + cols];
+                    let (out, tail) = rest.split_at_mut(cols * rows);
+                    rest = tail;
+                    if !ten_bit && plane.stride == cols {
+                        out.copy_from_slice(&plane.data[..out.len()]);
+                        continue;
+                    }
+                    let bytes = cols << usize::from(*ten_bit);
+                    for (y, row) in out.chunks_exact_mut(cols).enumerate() {
+                        let start = y * plane.stride;
+                        let src = &plane.data[start..start + bytes];
                         if *ten_bit {
-                            ffi::pack_u16_to_u8(row, out, y);
+                            ffi::pack_u16_to_u8(src, row, y);
                         } else {
-                            out.copy_from_slice(row);
+                            row.copy_from_slice(src);
                         }
-                        offset += cols;
                     }
                 }
             }
@@ -3449,7 +3461,7 @@ impl OutBytes {
         match self {
             Self::Owned(v) => v.len(),
             Self::Shared(a) => a.len(),
-            #[cfg(feature = "ffmpeg")]
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             Self::Planar { width, height, .. } => width * height + 2 * width.div_ceil(2) * height.div_ceil(2),
         }
     }
@@ -3458,7 +3470,7 @@ impl OutBytes {
         match self {
             Self::Owned(v) => Some(v),
             Self::Shared(a) => Arc::try_unwrap(a).ok(),
-            #[cfg(feature = "ffmpeg")]
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             Self::Planar { .. } => None,
         }
     }
@@ -4610,6 +4622,8 @@ impl WebSession {
                 }
                 return;
             }
+            self.scrub.continuous &= matches!(&frame, DecodedFrame::Owned(Frame::Video(v))
+                if v.pts.is_some_and(|t| t >= 0 && self.video_meta.is_some_and(|vm| vm.time_base.seconds_of(t) == pts)));
             self.seek_target = None;
         } else if self.client_clock > 0.25 && pts + 0.085 < self.client_clock {
             return;
@@ -4650,20 +4664,20 @@ impl WebSession {
         let full_range = frame_color.full_range;
         let vf = match frame {
             DecodedFrame::Owned(Frame::Video(vf)) => vf,
-            #[cfg(feature = "ffmpeg")]
-            DecodedFrame::Picture(picture)
-                if matches!(fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P | PixelFormat::Yuv420P10Le) =>
-            {
-                let data = OutBytes::Planar {
-                    picture, width: wu, height: hu, ten_bit: fmt == PixelFormat::Yuv420P10Le,
-                };
-                self.out_queue.push_back(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range });
-                return;
-            }
             DecodedFrame::Picture(picture) => picture.to_video_frame(),
             _ => unreachable!("receive_video returns only video"),
         };
 
+        #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+        if matches!(fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P | PixelFormat::Yuv420P10Le) {
+            let ten_bit = fmt == PixelFormat::Yuv420P10Le;
+            if !OutBytes::visible_420(&vf.planes, wu, hu, ten_bit) {
+                return;
+            }
+            let data = OutBytes::Planar { planes: vf.planes, width: wu, height: hu, ten_bit };
+            self.out_queue.push_back(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range });
+            return;
+        }
         if matches!(fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P) && vf.planes.len() >= 3 {
             let mut packed = self.take_pooled_buf(total_yuv);
             if pack_plane_8(&vf.planes[0], wu, hu, &mut packed)
@@ -4868,6 +4882,11 @@ impl WebSession {
             return;
         }
 
+        if self.scrub.continuous && (self.seek_target.is_none() || pkt.pts.is_none_or(|t| t < 0)
+            || (self.scrub.pending.is_none() && pkt.flags.keyframe))
+        {
+            self.scrub.continuous = false;
+        }
         if let Some(target) = self.scrub.pending.take()
             && let Some(p) = self.scrub.begin(&pkt, target)
         {
@@ -4923,6 +4942,7 @@ impl WebSession {
         let is_avi = self.container == "avi";
         if let Some(dec) = self.video_dec.as_mut() {
             if dec.send_packet(&pkt).is_err() {
+                self.scrub.continuous = false;
                 return;
             }
             while let Some((vf, ticks, w, h, fmt)) = receive_video(&mut **dec, &vm) {
@@ -5279,6 +5299,49 @@ mod tests {
         p.color_signal.matrix = matrix;
         p.color_signal.range = range;
         p
+    }
+
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+    #[test]
+    fn planar_output_excludes_padding_and_checks_partial_last_rows() {
+        use oxideav_core::VideoPlane;
+        let mut planes = vec![
+            VideoPlane { stride: 4, data: vec![1,2,3,99,4,5,6,99,7,8,9] },
+            VideoPlane { stride: 2, data: vec![10,11,12,13] },
+            VideoPlane { stride: 3, data: vec![14,15,99,16,17] },
+        ];
+        assert!(OutBytes::visible_420(&planes, 3, 3, false));
+        assert!(!OutBytes::visible_420(&planes, 3, 3, true));
+        planes[2].data.pop();
+        assert!(!OutBytes::visible_420(&planes, 3, 3, false));
+        planes[2].data.push(17);
+        let mut frame = OutBytes::Planar { planes, width: 3, height: 3, ten_bit: false };
+        let mut direct = vec![0; frame.len()];
+        frame.copy_to(&mut direct);
+        assert_eq!(direct, (1..=17).collect::<Vec<u8>>());
+        let ptr = frame.contiguous_ptr();
+        let packed = frame.into_owned_if_unique().unwrap();
+        assert_eq!(ptr, packed.as_ptr());
+        assert_eq!(packed, direct);
+    }
+
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+    #[test]
+    fn planar_ten_bit_output_restarts_dither_for_each_plane() {
+        let mut planes = Vec::new();
+        let mut expected = Vec::new();
+        for (cols, rows) in [(33, 5), (17, 3), (17, 3)] {
+            let stride = cols * 2 + 6;
+            let data = (0..stride * rows / 2).flat_map(|n| ((3 * n % 1024) as u16).to_le_bytes()).collect();
+            let plane = oxideav_core::VideoPlane { stride, data };
+            pack_plane_10_to_8(&plane, cols, rows, &mut expected);
+            planes.push(plane);
+        }
+        assert!(OutBytes::visible_420(&planes, 33, 5, true));
+        let frame = OutBytes::Planar { planes, width: 33, height: 5, ten_bit: true };
+        let mut direct = vec![0; frame.len()];
+        frame.copy_to(&mut direct);
+        assert_eq!(direct, expected);
     }
 
     #[test]

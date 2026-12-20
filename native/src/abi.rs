@@ -825,7 +825,7 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
             standby.set_active_streams(&active);
         }
         sess.rebuild_decoders();
-        #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+        #[cfg(feature = "full")]
         if sess.video_mode == VideoOutputMode::Software && sess.video_idx.is_some() && sess.video_dec.is_none() {
             return set_json_error(&mut st, "Cannot open the selected software video decoder");
         }
@@ -887,6 +887,7 @@ pub extern "C" fn pt_set_sub_stream(sub_stream: i32, cur_secs: f64) -> i32 {
         let Some(sess) = st.session.as_mut() else {
             return set_json_error(&mut st, "No open session");
         };
+        sess.scrub.continuous = false;
         let prev_sub = sess.sub_idx;
         sess.sub_idx = (sub_stream >= 0).then_some(sub_stream as u32);
         sess.rebuild_sub_decoder();
@@ -1007,6 +1008,7 @@ pub extern "C" fn pt_inject_mkv_cue(time_secs: f64, cluster_off: u64) -> i32 {
         if cluster_off < layout.segment_data_off {
             return 0;
         }
+        sess.scrub.continuous = false;
         insert_seek_cue(
             &mut sess.seek_cues,
             SeekCue {
@@ -1162,12 +1164,37 @@ fn seek_session_inner(
     let Some(sess) = st.session.as_mut() else {
         return set_json_error(st, "No open session");
     };
-    controller::CACHE.with(|c| c.borrow_mut().clear_miss());
+    controller::CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.clear_miss();
+        cache.last_seek_offset = -1;
+    });
     let clamped = if target_secs.is_finite() {
         target_secs.max(0.0)
     } else {
         0.0
     };
+    let video_only = snap_keyframe == 0 && direct_cue.is_none() && target_secs.is_finite()
+        && sess.video_mode == VideoOutputMode::Software && !sess.video_hidden && sess.container != "avi"
+        && sess.audio_idx.is_none() && sess.sub_idx.is_none() && sess.video_idx.is_some()
+        && sess.seek_idx.or(sess.video_idx) == sess.video_idx && sess.standby_demuxer.is_none()
+        && !sess.synthetic_cues_dirty && !sess.drop_until_keyframe;
+    if let Some(scrub::Landing { pts, w, h, matrix_id, full_range }) = sess.scrub.live.take()
+        && video_only && sess.seek_target.is_none() && !sess.demux_eof && sess.out_queue.is_empty()
+        && let Some(replay) = sess.scrub.replay(clamped, pts)
+    {
+        if let scrub::Replay::Previous(p) = replay {
+            sess.push_video(p.frame, p.pts, p.w, p.h, p.fmt);
+        }
+        sess.out_queue.push_back(OutItem::VideoYuv420 {
+            data: std::mem::take(&mut st.out_buf), pts, w, h, matrix_id, full_range,
+        });
+        sess.client_clock = clamped;
+        sess.controller.reset_for_seek(clamped, 0.0, true, false, sess.video_mode);
+        st.out_pts = clamped;
+        return 0;
+    }
+    sess.scrub.continuous = false;
     let seek_stream = sess.seek_idx.or(sess.video_idx).or(sess.audio_idx).unwrap_or(0);
     let tb = sess
         .stream_info(seek_stream)
@@ -1182,9 +1209,6 @@ fn seek_session_inner(
     sess.hidden_gop_bytes = 0;
     sess.demux_eof = false;
     sess.flushed_eof = false;
-    controller::CACHE.with(|c| {
-        c.borrow_mut().last_seek_offset = -1;
-    });
 
     // Swap in pre-parsed standby MKV demuxer (0 ms) or fall back to RAM tail upgrade (~15 ms),
     // and always re-apply active stream filtering so inactive audio/subtitle tracks are skipped.
@@ -1334,6 +1358,7 @@ fn seek_session_inner(
         && sess.video_meta.is_some_and(|vm| vm.time_base.is_valid())
     {
         sess.scrub.pending = Some(effective);
+        sess.scrub.continuous = video_only && landed_secs.is_some_and(|s| s >= 0.0 && s <= effective);
     } else {
         sess.scrub = scrub::Cache::default();
     }
@@ -1881,6 +1906,9 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
         return set_json_error(st, "No open session");
     };
     controller::CACHE.with(|c| c.borrow_mut().clear_miss());
+    if sess.scrub.live.take().is_some() {
+        sess.scrub.continuous = false;
+    }
     if let Some(buf) = prev_out.into_owned_if_unique() {
         sess.recycle_buf(buf);
     }
@@ -1975,6 +2003,11 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
             STEP_VIDEO_RGBA
         }
         Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
+            if sess.scrub.continuous && sess.seek_target.is_none() && !sess.demux_eof && sess.out_queue.is_empty() {
+                sess.scrub.live = Some(scrub::Landing { pts, w, h, matrix_id, full_range });
+            } else {
+                sess.scrub.continuous = false;
+            }
             sess.controller.on_video_frame(pts);
             st.out_buf = data;
             st.out_pts = pts;
@@ -2210,15 +2243,12 @@ mod tests {
         (head, seg_data_off)
     }
 
-    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
-    fn open_software_mkv(args: &[&str]) {
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
-            .args(args)
-            .args(["-f", "matroska", "-"])
-            .output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let clip = out.stdout;
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+    fn open_software_mkv(rate: u32, bframes: u32, luma: impl IntoIterator<Item = u8>) {
+        let path = std::env::temp_dir().join(format!("software-{}-{:?}.mkv", std::process::id(), std::thread::current().id()));
+        refcheck::video_fixture::h264_mkv(&path, rate, 300, bframes, luma);
+        let clip = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
         let size = clip.len() as u64;
         ffi::test_host::install(size, move |offset, dst| {
             let src = clip.get(offset as usize..).unwrap_or_default();
@@ -2232,11 +2262,10 @@ mod tests {
         assert_eq!(pt_configure(0, -1, -1, MODE_SOFTWARE), 0);
     }
 
-    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
     #[test]
     fn exact_seek_keeps_long_preroll_and_resumes_after_a_cached_preview() {
-        open_software_mkv(&["testsrc2=s=64x48:r=50", "-frames:v", "200", "-c:v", "libx264",
-            "-bf", "0", "-g", "300", "-sc_threshold", "0"]);
+        open_software_mkv(50, 0, 20..220);
         let mut truth = Vec::new();
         for _ in 0..200 {
             assert_eq!(pt_step(), STEP_VIDEO_YUV420);
@@ -2267,10 +2296,47 @@ mod tests {
         ffi::test_host::clear();
     }
 
-    #[cfg(all(feature = "ffmpeg", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+    #[test]
+    fn adjacent_seek_reuses_the_live_output_and_resumes_in_order() {
+        open_software_mkv(50, 0, 20..180);
+        let mut truth = Vec::new();
+        for i in 0..148 {
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            if i >= 144 {
+                truth.push((pt_out_pts(), unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) }.to_vec()));
+            }
+        }
+        assert_eq!(pt_seek_ex(2.891, 0, 0), 0);
+        assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+        let retained = pt_out_ptr();
+        pt_seek_hint(0.0);
+        assert_eq!(pt_seek_ex(2.891, 0, 0), 0);
+        assert_eq!(pt_cache_seek_offset(), -1);
+        assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+        assert_eq!(pt_out_ptr(), retained);
+        assert_eq!(pt_seek_ex(2.88, 0, 0), 0);
+        STATE.with(|cell| assert!(cell.borrow().session.as_ref().unwrap().video_seeded));
+        for (i, (pts, expected)) in truth.iter().enumerate() {
+            assert_eq!(pt_step(), STEP_VIDEO_YUV420);
+            assert_eq!(pt_out_pts(), *pts);
+            assert_eq!((pt_out_w(), pt_out_h()), (64, 48));
+            if i == 1 {
+                assert_eq!(pt_out_ptr(), retained);
+            }
+            let mut bytes = vec![0; pt_out_len()];
+            STATE.with(|cell| cell.borrow().out_buf.copy_to(&mut bytes));
+            assert_eq!(&bytes, expected);
+        }
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+    }
+
+    #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
     #[test]
     fn software_restarts_after_hidden_playback_and_drains_delayed_frames() {
-        open_software_mkv(&["color=black:s=64x48:r=10", "-frames:v", "6", "-c:v", "libx264", "-bf", "2"]);
+        open_software_mkv(10, 2, [16; 6]);
         // No hidden packets: recovery must wait for the next keyframe and
         // discard queued decoder state without permanently signalling EOF.
         pt_set_hidden(1);

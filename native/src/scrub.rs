@@ -23,6 +23,20 @@ pub(super) struct Picture {
     bytes: usize,
 }
 
+/// Only the metadata lives here. The ABI owns the bytes until its next step.
+pub(super) struct Landing {
+    pub pts: f64,
+    pub w: u32,
+    pub h: u32,
+    pub matrix_id: u8,
+    pub full_range: bool,
+}
+
+pub(super) enum Replay {
+    Current,
+    Previous(Picture),
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     pub pending: Option<f64>,
@@ -33,6 +47,8 @@ pub(super) struct Cache {
     previous: Option<f64>,
     skipped: Option<f64>,
     preview: Option<f64>,
+    pub continuous: bool,
+    pub live: Option<Landing>,
 }
 
 impl Cache {
@@ -45,7 +61,7 @@ impl Cache {
         packet.data.hash(&mut hash);
         let landing = (packet.stream_index, pts, packet.dts, hash.finish());
         if self.landing != Some(landing) {
-            *self = Self { landing: Some(landing), ..Self::default() };
+            *self = Self { landing: Some(landing), continuous: self.continuous, ..Self::default() };
         }
         self.previous = None;
         self.skipped = None;
@@ -64,8 +80,31 @@ impl Cache {
         if before(target, picture.pts) && !picture.after.is_some_and(|p| before(p, target)) {
             return None;
         }
+        self.continuous = false;
         self.preview = Some(picture.pts);
         Some(picture)
+    }
+
+    /// A repeat needs only the ABI's last output. Stepping back one
+    /// picture also needs the last *decoded* predecessor and proof that
+    /// no skipped picture belongs in the interval. Otherwise restart.
+    pub fn replay(&mut self, target: f64, current: f64) -> Option<Replay> {
+        if !self.continuous || self.skipped.is_some_and(|s| !before(s, target)) {
+            return None;
+        }
+        if (current - target).abs() <= 1e-6 || target == self.target {
+            return Some(Replay::Current);
+        }
+        let p = self.pictures.back()?;
+        if self.previous != Some(p.pts) || !before(p.pts, current) || before(p.pts, target)
+            || !matches!(p.fmt, PixelFormat::Yuv420P | PixelFormat::YuvJ420P | PixelFormat::Yuv420P10Le)
+            || (before(target, p.pts) && !p.after.is_some_and(|a| before(a, target)))
+        {
+            return None;
+        }
+        self.continuous = false;
+        self.target = target;
+        self.pop_last().map(Replay::Previous)
     }
 
     pub fn skipped(&mut self, pts: f64) {
@@ -84,11 +123,13 @@ impl Cache {
             _ => return,
         };
         if ticks.is_none_or(|t| t < 0 || tb.seconds_of(t) != pts) {
+            self.continuous = false;
             self.previous = None;
             return;
         }
         let after = self.previous.replace(pts).map(|p| self.skipped.map_or(p, |s| s.max(p)));
         if bytes > MAX_BYTES || self.pictures.back().is_some_and(|p| p.pts >= pts) {
+            self.continuous = false;
             return;
         }
         while self.bytes + bytes > MAX_BYTES || self.pictures.len() == MAX_PICTURES {
