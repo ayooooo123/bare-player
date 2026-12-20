@@ -1180,19 +1180,29 @@ fn seek_session_inner(
         && sess.seek_idx.or(sess.video_idx) == sess.video_idx && sess.standby_demuxer.is_none()
         && !sess.synthetic_cues_dirty && !sess.drop_until_keyframe;
     if let Some(scrub::Landing { pts, w, h, matrix_id, full_range }) = sess.scrub.live.take()
-        && video_only && sess.seek_target.is_none() && !sess.demux_eof && sess.out_queue.is_empty()
+        && video_only && sess.seek_target.is_none()
         && let Some(replay) = sess.scrub.replay(clamped, pts)
     {
-        if let scrub::Replay::Previous(p) = replay {
-            sess.push_video(p.frame, p.pts, p.w, p.h, p.fmt);
+        // The decoder can release several pictures at once, especially on
+        // drain. Replay ahead of that tail; neither seek nor flush it again.
+        let tail = sess.out_queue.len();
+        let ready = match replay {
+            scrub::Replay::Current => true,
+            scrub::Replay::Previous(p) => {
+                sess.push_video(p.frame, p.pts, p.w, p.h, p.fmt);
+                sess.out_queue.len() > tail
+            }
+        };
+        if ready {
+            sess.out_queue.push_back(OutItem::VideoYuv420 {
+                data: std::mem::take(&mut st.out_buf), pts, w, h, matrix_id, full_range,
+            });
+            sess.out_queue.rotate_left(tail);
+            sess.client_clock = clamped;
+            sess.controller.reset_for_seek(clamped, 0.0, true, false, sess.video_mode);
+            st.out_pts = clamped;
+            return 0;
         }
-        sess.out_queue.push_back(OutItem::VideoYuv420 {
-            data: std::mem::take(&mut st.out_buf), pts, w, h, matrix_id, full_range,
-        });
-        sess.client_clock = clamped;
-        sess.controller.reset_for_seek(clamped, 0.0, true, false, sess.video_mode);
-        st.out_pts = clamped;
-        return 0;
     }
     sess.scrub.continuous = false;
     let seek_stream = sess.seek_idx.or(sess.video_idx).or(sess.audio_idx).unwrap_or(0);
@@ -2003,7 +2013,7 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
             STEP_VIDEO_RGBA
         }
         Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
-            if sess.scrub.continuous && sess.seek_target.is_none() && !sess.demux_eof && sess.out_queue.is_empty() {
+            if sess.scrub.continuous && sess.seek_target.is_none() {
                 sess.scrub.live = Some(scrub::Landing { pts, w, h, matrix_id, full_range });
             } else {
                 sess.scrub.continuous = false;
@@ -2301,7 +2311,7 @@ mod tests {
     fn adjacent_seek_reuses_the_live_output_and_resumes_in_order() {
         open_software_mkv(50, 0, 20..180);
         let mut truth = Vec::new();
-        for i in 0..148 {
+        for i in 0..160 {
             assert_eq!(pt_step(), STEP_VIDEO_YUV420);
             if i >= 144 {
                 truth.push((pt_out_pts(), unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) }.to_vec()));
@@ -2310,6 +2320,12 @@ mod tests {
         assert_eq!(pt_seek_ex(2.891, 0, 0), 0);
         assert_eq!(pt_step(), STEP_VIDEO_YUV420);
         let retained = pt_out_ptr();
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            let sess = st.session.as_ref().unwrap();
+            assert!(sess.scrub.live.is_some(), "missing landing at {}, pending {:?}, queued {}, eof {}",
+                st.out_pts, sess.seek_target, sess.out_queue.len(), sess.demux_eof);
+        });
         pt_seek_hint(0.0);
         assert_eq!(pt_seek_ex(2.891, 0, 0), 0);
         assert_eq!(pt_cache_seek_offset(), -1);
@@ -2328,6 +2344,7 @@ mod tests {
             STATE.with(|cell| cell.borrow().out_buf.copy_to(&mut bytes));
             assert_eq!(&bytes, expected);
         }
+        assert_eq!(pt_step(), STEP_EOF);
         pt_close();
         pt_cache_clear_all();
         ffi::test_host::clear();
