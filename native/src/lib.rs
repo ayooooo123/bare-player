@@ -4774,7 +4774,7 @@ impl WebSession {
         }
     }
 
-    fn handle_video_packet(&mut self, pkt: Packet) {
+    fn handle_video_packet(&mut self, mut pkt: Packet) {
         let Some(vm) = self.video_meta else { return };
         let tb = vm.time_base;
 
@@ -4935,6 +4935,21 @@ impl WebSession {
                 }
                 return;
             }
+        }
+
+        // Only discard an initial run of timed AV1 samples. Once we have a
+        // picture, keep the decoder's normal output and fallback clock.
+        // One container sample carries one temporal unit in these formats.
+        if vm.codec_kind == VideoCodecKind::Av1 && !self.video_seeded
+            && matches!(self.container.as_str(), "mp4" | "matroska" | "webm")
+            && let Some(target) = self.seek_target
+            && pkt.pts.is_some_and(|t| t >= 0)
+            && let Some(pts) = pkt_pts_secs
+            && self.scrub.outside_window(pts, target, &vm)
+        {
+            // The decoder must still see hidden frames and slot updates.
+            pkt.flags.discard = true;
+            self.scrub.skipped(pts);
         }
 
         let mut first_frame = None;

@@ -107,6 +107,17 @@ impl Cache {
         self.pop_last().map(Replay::Previous)
     }
 
+    /// Keep at least the nominal preview window before the target. Luma
+    /// alone costs at least one byte per sample, including for 10-bit input.
+    pub fn outside_window(&self, pts: f64, target: f64, vm: &super::ActiveVideoMeta) -> bool {
+        let samples = u64::from(vm.width) * u64::from(vm.height);
+        if self.landing.is_none() || samples == 0 {
+            return false;
+        }
+        let keep = (MAX_BYTES as u64 / samples).clamp(2, MAX_PICTURES as u64);
+        before(pts + keep as f64 * vm.frame_dur, target)
+    }
+
     pub fn skipped(&mut self, pts: f64) {
         self.skipped = Some(self.skipped.map_or(pts, |last| last.max(pts)));
     }
