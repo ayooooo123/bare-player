@@ -340,7 +340,26 @@ pub fn pack_u16_to_u8(src_row: &[u8], dst_row: &mut [u8], row: usize) {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. Each pair of unaligned
+        // loads reads exactly one 32-byte block, even on a padded row.
+        // The shifted values are at most 256, so packus clamps exactly.
+        unsafe {
+            let pattern = _mm_loadl_epi64(d4.as_ptr().cast());
+            let d = _mm_unpacklo_epi64(pattern, pattern);
+            let blocks = src_row.as_chunks::<32>().0;
+            for (out, block) in dst_row.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+                let lo = _mm_loadu_si128(block.as_ptr().cast());
+                let hi = _mm_loadu_si128(block.as_ptr().add(16).cast());
+                let a = _mm_srli_epi16::<2>(_mm_add_epi16(lo, d));
+                let b = _mm_srli_epi16::<2>(_mm_add_epi16(hi, d));
+                _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_packus_epi16(a, b));
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
     {
         // A fixed block lets LLVM use packed loads, shifts and narrowing.
         let pixels = src_row.as_chunks::<2>().0.as_chunks::<16>().0;
