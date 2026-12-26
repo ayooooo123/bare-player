@@ -315,9 +315,7 @@ pub fn clamp_stereo_simd(dst_l: &mut [f32], dst_r: &mut [f32]) {
     }
 }
 
-/// 10-bit little-endian samples to 8-bit with 4x4 Bayer ordered dithering, 16 pixels per two SIMD ops.
-/// Exact multiples of 4 (`px & 3 == 0`) remain untouched while fractional 10-bit steps dither across 2x2 quads.
-#[cfg(target_arch = "wasm32")]
+/// Narrow one visible row of 10-bit little-endian samples with 4x4 Bayer ordered dithering.
 pub fn pack_u16_to_u8(src_row: &[u8], dst_row: &mut [u8], row: usize) {
     const BAYER_4X4: [[u16; 4]; 4] = [
         [0, 2, 1, 3],
@@ -326,17 +324,49 @@ pub fn pack_u16_to_u8(src_row: &[u8], dst_row: &mut [u8], row: usize) {
         [2, 0, 3, 1],
     ];
     let d4 = BAYER_4X4[row & 3];
-    let d = u16x8(d4[0], d4[1], d4[2], d4[3], d4[0], d4[1], d4[2], d4[3]);
     let cols = dst_row.len().min(src_row.len() / 2);
     let chunks16 = cols / 16;
-    let sp = src_row.as_ptr();
-    let dp = dst_row.as_mut_ptr();
-    for i in 0..chunks16 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let d = u16x8(d4[0], d4[1], d4[2], d4[3], d4[0], d4[1], d4[2], d4[3]);
+        let sp = src_row.as_ptr();
+        let dp = dst_row.as_mut_ptr();
+        for i in 0..chunks16 {
+            unsafe {
+                let lo = u16x8_shr(u16x8_add(v128_load(sp.add(i * 32) as *const v128), d), 2);
+                let hi = u16x8_shr(u16x8_add(v128_load(sp.add(i * 32 + 16) as *const v128), d), 2);
+                let packed = u8x16_narrow_i16x8(lo, hi);
+                v128_store(dp.add(i * 16) as *mut v128, packed);
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. Each pair of unaligned
+        // loads reads exactly one 32-byte block, even on a padded row.
+        // The shifted values are at most 256, so packus clamps exactly.
         unsafe {
-            let lo = u16x8_shr(u16x8_add(v128_load(sp.add(i * 32) as *const v128), d), 2);
-            let hi = u16x8_shr(u16x8_add(v128_load(sp.add(i * 32 + 16) as *const v128), d), 2);
-            let packed = u8x16_narrow_i16x8(lo, hi);
-            v128_store(dp.add(i * 16) as *mut v128, packed);
+            let pattern = _mm_loadl_epi64(d4.as_ptr().cast());
+            let d = _mm_unpacklo_epi64(pattern, pattern);
+            let blocks = src_row.as_chunks::<32>().0;
+            for (out, block) in dst_row.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+                let lo = _mm_loadu_si128(block.as_ptr().cast());
+                let hi = _mm_loadu_si128(block.as_ptr().add(16).cast());
+                let a = _mm_srli_epi16::<2>(_mm_add_epi16(lo, d));
+                let b = _mm_srli_epi16::<2>(_mm_add_epi16(hi, d));
+                _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_packus_epi16(a, b));
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
+    {
+        // A fixed block lets LLVM use packed loads, shifts and narrowing.
+        let pixels = src_row.as_chunks::<2>().0.as_chunks::<16>().0;
+        for (out, block) in dst_row.as_chunks_mut::<16>().0.iter_mut().zip(pixels) {
+            for i in 0..16 {
+                out[i] = ((u16::from_le_bytes(block[i]) + d4[i & 3]) >> 2).min(255) as u8;
+            }
         }
     }
     for i in (chunks16 * 16)..cols {

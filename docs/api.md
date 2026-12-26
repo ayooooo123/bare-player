@@ -26,6 +26,8 @@ Probe the source and return the parsed media manifest (`container`, `duration`, 
 
 Select streams (`video`, `audio`, `subtitle`), output `mode` (`'mse'`, `'webcodecs'`, or `'software'`), and optional `audioMse`.
 
+For software video decoding, build the `full` tier and select `mode: 'software'`. The native player decodes video with the Rust codecs and copies visible YUV rows directly into the JavaScript output buffer.
+
 ### `const segment = await player.nextSegment([options])`
 
 Decode or remux the next segment, or return `null` at EOF.
@@ -36,7 +38,7 @@ Async iterator over all segments until EOF.
 
 ### `const pts = await player.seek(timeSec[, options])`
 
-Seek to `timeSec` (seconds) and return the landed presentation timestamp.
+Seek to `timeSec` (seconds) and return the landed presentation timestamp. For a precise seek in software mode, use `await player.seek(timeSec, { snapKeyframe: false })`.
 
 ### `player.selectSubtitle(streamIndex[, currentTimeSec])`
 

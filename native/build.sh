@@ -23,11 +23,15 @@ fi
 PROFILE="release-lite"
 FEATURES_ARGS="--no-default-features --features lite"
 OUT_NAME="bare-player.bare"
-if [ "$TIER" = "full" ]; then
-  PROFILE="release"
-  FEATURES_ARGS="--no-default-features --features full"
-  OUT_NAME="bare-player-full.bare"
-fi
+case "$TIER" in
+  lite) ;;
+  full)
+    PROFILE="release"
+    FEATURES_ARGS="--no-default-features --features full"
+    OUT_NAME="bare-player-full.bare"
+    ;;
+  *) echo "Unsupported tier: $TIER" >&2; exit 1 ;;
+esac
 
 if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
   SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
